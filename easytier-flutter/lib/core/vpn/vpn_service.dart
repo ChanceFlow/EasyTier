@@ -102,6 +102,7 @@ class VpnRequest {
     this.dns = const <String>[],
     this.mtu = 1300,
     this.session = 'EasyTier',
+    this.instanceId,
     this.disallowedApplications = const <String>[],
   });
 
@@ -125,6 +126,9 @@ class VpnRequest {
   /// `VpnService.Builder.setSession` label shown in the system VPN list.
   final String session;
 
+  /// Core network instance id owning this tunnel (used to reconcile on resume).
+  final String? instanceId;
+
   /// Extra packages excluded from the tunnel. This app's own package is always
   /// excluded natively (peer/RPC sockets must not loop back into the TUN).
   final List<String> disallowedApplications;
@@ -136,6 +140,7 @@ class VpnRequest {
     'dns': dns,
     'mtu': mtu,
     'session': session,
+    if (instanceId != null) 'instanceId': instanceId,
     'disallowedApplications': disallowedApplications,
   };
 
@@ -148,7 +153,9 @@ class VpnRequest {
 ///
 /// The native side is the owner of the descriptor (it closes it on teardown);
 /// the Rust core only borrows it. [fd] is therefore only meaningful while the
-/// tunnel is up, and must never be closed from Dart.
+/// tunnel is up, and must never be closed from Dart. When hydrated from a
+/// pre-existing native tunnel after engine re-attach, [fd] may be `-1` (meaning
+/// the core already holds the live fd).
 class VpnTunnel {
   const VpnTunnel({
     required this.fd,
@@ -158,9 +165,11 @@ class VpnTunnel {
     this.dns = const <String>[],
     this.mtu = 0,
     this.session = 'EasyTier',
+    this.instanceId,
   });
 
-  /// Raw TUN file descriptor produced by `ParcelFileDescriptor.detachFd()`.
+  /// Raw TUN file descriptor produced by `ParcelFileDescriptor.detachFd()`, or
+  /// `-1` when adopted from an already-running native tunnel.
   final int fd;
 
   final String ipv4Cidr;
@@ -169,6 +178,7 @@ class VpnTunnel {
   final List<String> dns;
   final int mtu;
   final String session;
+  final String? instanceId;
 
   static VpnTunnel fromMap(Map<Object?, Object?> map) {
     final fd = map['fd'];
@@ -186,6 +196,7 @@ class VpnTunnel {
       dns: _stringList(map['dns']),
       mtu: map['mtu'] as int? ?? 0,
       session: map['session'] as String? ?? 'EasyTier',
+      instanceId: map['instanceId'] as String?,
     );
   }
 
@@ -203,6 +214,7 @@ class VpnStatus {
     this.routes = const <String>[],
     this.dns = const <String>[],
     this.mtu = 0,
+    this.instanceId,
     this.lastError,
   });
 
@@ -212,6 +224,7 @@ class VpnStatus {
   final List<String> routes;
   final List<String> dns;
   final int mtu;
+  final String? instanceId;
 
   /// Last native `establish()`/start failure, if any.
   final String? lastError;
@@ -223,6 +236,7 @@ class VpnStatus {
     routes: _stringList(map['routes']),
     dns: _stringList(map['dns']),
     mtu: map['mtu'] as int? ?? 0,
+    instanceId: map['instanceId'] as String?,
     lastError: map['lastError'] as String?,
   );
 
@@ -279,6 +293,13 @@ sealed class VpnEvent {
         return VpnTileActionEvent(
           VpnTileAction.fromWire(raw['action']) ?? VpnTileAction.start,
         );
+      case 'restore':
+        return VpnRestoreRequested(
+          instanceId: raw['instanceId'] as String?,
+          ipv4Cidr: raw['ipv4Cidr'] as String?,
+        );
+      case 'networkChanged':
+        return const VpnNetworkChanged();
       default:
         return null;
     }
@@ -314,6 +335,20 @@ final class VpnTileActionEvent extends VpnEvent {
   const VpnTileActionEvent(this.action);
 
   final VpnTileAction action;
+}
+
+/// The OS restarted `EasyTierVpnService` (`START_STICKY` / Always-on) and wants
+/// Dart to restore the core instance and attach a fresh TUN fd.
+final class VpnRestoreRequested extends VpnEvent {
+  const VpnRestoreRequested({this.instanceId, this.ipv4Cidr});
+
+  final String? instanceId;
+  final String? ipv4Cidr;
+}
+
+/// Underlying physical network (Wi-Fi / cellular) changed on Android.
+final class VpnNetworkChanged extends VpnEvent {
+  const VpnNetworkChanged();
 }
 
 /// The VPN seam. Two implementations ship here: [MethodChannelVpnService]
@@ -366,6 +401,9 @@ abstract class VpnService {
   /// Drains a quick-settings tile tap that happened while Dart was not
   /// listening (the tile persists it and opens the app).
   Future<VpnTileAction?> consumeTileAction() async => null;
+
+  /// Drains a pending OS-initiated tunnel restore (instance id or `__last__`).
+  Future<String?> consumePendingRestore() async => null;
 
   /// Releases channel/stream resources.
   Future<void> dispose() async {}
@@ -547,6 +585,17 @@ class MethodChannelVpnService extends VpnService {
   }
 
   @override
+  Future<String?> consumePendingRestore() async {
+    try {
+      return await _method.invokeMethod<String>('consumePendingRestore');
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
   Future<void> dispose() async {
     final subscription = _subscription;
     _subscription = null;
@@ -615,6 +664,8 @@ class FakeVpnService extends VpnService {
     return consentGranted;
   }
 
+  String? pendingRestore;
+
   @override
   Future<VpnTunnel?> start(VpnRequest request) async {
     startCalls++;
@@ -628,6 +679,7 @@ class FakeVpnService extends VpnService {
       dns: request.dns,
       mtu: request.mtu,
       session: request.session,
+      instanceId: request.instanceId,
     );
     currentTunnel = tunnel;
     return tunnel;
@@ -648,7 +700,20 @@ class FakeVpnService extends VpnService {
     routes: currentTunnel?.routes ?? const <String>[],
     dns: currentTunnel?.dns ?? const <String>[],
     mtu: currentTunnel?.mtu ?? 0,
+    instanceId: currentTunnel?.instanceId,
   );
+
+  @override
+  Future<String?> consumePendingRestore() async {
+    final value = pendingRestore;
+    pendingRestore = null;
+    return value;
+  }
+
+  void emitRestore(String? instanceId) =>
+      _emit(VpnRestoreRequested(instanceId: instanceId));
+
+  void emitNetworkChanged() => _emit(const VpnNetworkChanged());
 
   @override
   Future<void> updateNotification({

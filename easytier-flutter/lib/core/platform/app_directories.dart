@@ -3,18 +3,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Host facts `dart:io` cannot discover on Android/iOS.
-///
-/// The core client persists network configurations in a directory it is handed
-/// at boot. On desktop that is a well-known `$HOME`/`APPDATA` path; inside a
-/// mobile sandbox `dart:io` has no API for the app's private directory, and the
-/// previous temp-directory fallback was not reliably writable — which showed up
-/// as an empty network list ("No networks yet") even after the user added a
-/// network, because the add could not be persisted.
-///
-/// The Android host (`MainActivity`) answers `filesDir` on
-/// [channelName], so the client can store configurations in app-private,
-/// restart-surviving storage without pulling in a plugin dependency.
+/// Host facts and OS background-keepalive helpers that `dart:io` cannot reach
+/// inside a mobile sandbox.
 abstract final class AppDirectories {
   static const MethodChannel _channel = MethodChannel(
     'com.kkrainbow.easytier/app',
@@ -26,9 +16,6 @@ abstract final class AppDirectories {
   static Future<String?> configDirectory() async {
     if (kIsWeb) return null;
     if (!Platform.isAndroid && !Platform.isIOS) return null;
-    // The engine may still be wiring the activity's channels when Dart starts;
-    // a short bounded retry keeps first-launch configuration storage working
-    // instead of silently falling back to an unwritable temp path.
     for (var attempt = 0; attempt < 5; attempt++) {
       final directory = await _filesDir();
       if (directory != null) {
@@ -60,6 +47,48 @@ abstract final class AppDirectories {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  /// Whether Android exempts this app from battery optimization (Doze).
+  /// Returns `null` on non-Android platforms or when no host channel exists.
+  static Future<bool?> isIgnoringBatteryOptimizations() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<bool>(
+        'isIgnoringBatteryOptimizations',
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Opens the Android dialog/settings to exempt this VPN from Doze/OEM kills.
+  static Future<bool> requestIgnoreBatteryOptimizations() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'requestIgnoreBatteryOptimizations',
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Opens the OS App Info screen (for OEM Autostart / Background restrictions).
+  static Future<void> openAppSettings() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('openAppSettings');
+    } on MissingPluginException {
+      // Headless / test environment without Android channel.
+    } on PlatformException {
+      // Same.
     }
   }
 }

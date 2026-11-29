@@ -66,11 +66,14 @@ is to copy the network's TOML from Config → source editor (`<>`) first.
 
 | File | Responsibility |
 | --- | --- |
-| `.../MainActivity.kt` | Flutter host + `MethodChannel("com.kkrainbow.easytier/vpn")` / `EventChannel("com.kkrainbow.easytier/vpn/events")` / `MethodChannel("com.kkrainbow.easytier/app")`; VPN consent flow, service start/stop, notification permission, live rate updates, tile-action drain, app-sandbox directories |
-| `.../EasyTierVpnService.kt` | Real `android.net.VpnService`: `establish()` → `detachFd()`, foreground service, `onRevoke`, single-tunnel enforcement, fd ownership/lifecycle |
+| `.../EasyTierApplication.kt` | Process-wide `FlutterEngine` cache (`easytier_main`) + `VpnHostBridge` owner, so destroying `MainActivity` never kills Dart/FFI or drops VPN events |
+| `.../VpnHostBridge.kt` | Owns `MethodChannel("com.kkrainbow.easytier/vpn")`, `EventChannel("com.kkrainbow.easytier/vpn/events")`, `MethodChannel("com.kkrainbow.easytier/app")`, notification watchdog, battery optimization helpers, and weak Activity ref |
+| `.../VpnStateStore.kt` | Persists desired tunnel state + `instanceId` across process restarts (`START_STICKY` / Always-on restore) |
+| `.../MainActivity.kt` | Thin UI host attached to the cached `FlutterEngine` (`shouldDestroyEngineWithHost() == false`); forwards permission/consent dialogs |
+| `.../EasyTierVpnService.kt` | Real `android.net.VpnService`: `establish()` → `detachFd()`, foreground service, `START_STICKY` restore, `onTaskRemoved` keepalive, `ConnectivityManager.NetworkCallback`, `onRevoke`, fd ownership/lifecycle |
 | `.../VpnNotification.kt` | Single source of truth for the ongoing notification (channel id, notification id, copy, actions, rate formatting) |
-| `.../EasyTierVpnTileService.kt` | Quick-settings tile (start/stop; falls back to opening the app) |
-| `.../VpnEvents.kt` | Process-wide event bus (service → activity) and tile → Dart bridge |
+| `.../EasyTierVpnTileService.kt` | Quick-settings tile (start/stop; stop works headlessly without opening the app) |
+| `.../VpnEvents.kt` | Process-wide event bus (service → host bridge) and tile → Dart bridge |
 | `res/values{,-zh-rCN}/strings.xml` | Notification/tile copy |
 | `res/drawable/ic_notification.xml`, `vpn_tile_icon.xml` | Status-bar and tile icons |
 
@@ -95,25 +98,26 @@ Commands (`MethodChannel "com.kkrainbow.easytier/vpn"`):
 | Method | Args | Result |
 | --- | --- | --- |
 | `prepare` | — | `bool` (consent granted; shows the system dialog when needed) |
-| `start` | `{ipv4Cidr, ipv6Cidr?, routes, dns, mtu, session, disallowedApplications}` | `{type:"started", fd, ipv4Cidr, ipv6Cidr, routes, dns, mtu, session}` |
+| `start` | `{ipv4Cidr, ipv6Cidr?, routes, dns, mtu, session, instanceId?, disallowedApplications}` | `{type:"started", fd, ipv4Cidr, ipv6Cidr, routes, dns, mtu, session, instanceId?}` |
 | `stop` | — | `null` |
-| `status` | — | `{running, ipv4Cidr, ipv6Cidr, routes, dns, mtu, lastError}` |
+| `status` | — | `{running, ipv4Cidr, ipv6Cidr, routes, dns, mtu, instanceId?, lastError}` |
 | `requestPermission` | — | `bool` (POST_NOTIFICATIONS, Android 13+) |
 | `notificationStatus` | — | `{granted, enabled}` |
 | `openNotificationSettings` | — | `null` |
 | `updateNotification` | `{rxBps, txBps, connected}` | `null` |
 | `consumeTileAction` | — | `"start" \| "stop" \| null` |
+| `consumePendingRestore` | — | `instanceId \| "__last__" \| null` |
 
-Host facts (`MethodChannel "com.kkrainbow.easytier/app"`) — answered because
-`dart:io` cannot discover the app sandbox on Android. Without `filesDir` the
-client fell back to a temp directory, could not persist networks, and showed
-"No networks yet" even after one had been added:
+Host facts (`MethodChannel "com.kkrainbow.easytier/app"`):
 
 | Method | Result |
 | --- | --- |
 | `filesDir` | `String` — the app-private dir; the client stores `easytier/easytier_flutter.json` inside it |
 | `cacheDir` | `String` (diagnostics only) |
 | `packageName` | `String` |
+| `isIgnoringBatteryOptimizations` | `bool` — whether Android exempts this app from Doze / background kills |
+| `requestIgnoreBatteryOptimizations` | `bool` — launches the system "Ignore battery optimizations" prompt/settings |
+| `openAppSettings` | `null` — opens App Info (OEM autostart / background limits) |
 
 `start` throws `PlatformException` with `need_prepare` (consent missing),
 `bad_args`, `vpn_busy` (another start/consent request in flight),
@@ -126,7 +130,9 @@ Events (`EventChannel "com.kkrainbow.easytier/vpn/events"`):
 | `started` | tunnel map (as above) | Tunnel ready, **only** when it was not started by the pending `start` call (tile / service restart) so the fd is handed over exactly once |
 | `stopped` | `reason`: `user` \| `revoked` \| `destroy` \| `superseded` \| `error` | Tunnel down. `revoked` = another VPN app took the slot |
 | `error` | `message` | Native establish/start failure |
-| `tileAction` | `action`: `start` \| `stop` | Quick-settings tile tapped while the app is in the foreground |
+| `tileAction` | `action`: `start` \| `stop` | Quick-settings tile tapped while the host bridge is live |
+| `restore` | `{instanceId?, ipv4Cidr?}` | Service restarted by OS (`START_STICKY` / Always-on) and asks Dart to restore the core |
+| `networkChanged` | — | Underlying default physical network changed (Wi-Fi ↔ cellular) |
 
 ## fd handoff
 

@@ -60,6 +60,7 @@ internal object VpnNotification {
         val rxBps: Double = 0.0,
         val txBps: Double = 0.0,
         val stale: Boolean = false,
+        val reconnecting: Boolean = false,
     )
 
     /** Creates the channel if needed and drops the legacy one. Idempotent. */
@@ -133,7 +134,7 @@ internal object VpnNotification {
      * the notification then belongs to the system's FGS lifecycle.
      */
     fun notify(context: Context, state: State) {
-        if (!EasyTierVpnService.isRunning()) return
+        if (!EasyTierVpnService.isForegroundAlive()) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         try {
             manager.notify(NOTIFICATION_ID, build(context, state))
@@ -143,6 +144,7 @@ internal object VpnNotification {
     }
 
     private fun contentText(context: Context, state: State): String = when {
+        state.reconnecting -> context.getString(R.string.notification_text_reconnecting)
         !state.connected -> context.getString(R.string.notification_text_idle)
         state.stale -> context.getString(R.string.notification_text_background)
         // Plain text on purpose: platform notification text has a single

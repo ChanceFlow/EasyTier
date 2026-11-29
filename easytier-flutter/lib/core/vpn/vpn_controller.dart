@@ -75,6 +75,10 @@ class VpnController {
       StreamController<VpnStopReason>.broadcast();
   final StreamController<VpnTileAction> _tileActions =
       StreamController<VpnTileAction>.broadcast();
+  final StreamController<String?> _restoreRequests =
+      StreamController<String?>.broadcast();
+  final StreamController<void> _networkChanges =
+      StreamController<void>.broadcast();
 
   /// The core-bridge adapter. Wire either this or [tunFds], not both: both
   /// deliver the same fd for the same tunnel.
@@ -100,6 +104,12 @@ class VpnController {
 
   /// Quick-settings tile taps: the UI should start/stop the tunnel in response.
   Stream<VpnTileAction> get tileActions => _tileActions.stream;
+
+  /// OS-initiated restore requests (`START_STICKY` / Always-on VPN).
+  Stream<String?> get restoreRequests => _restoreRequests.stream;
+
+  /// Default physical network changes observed by the Android VPN service.
+  Stream<void> get networkChanges => _networkChanges.stream;
 
   /// The live tunnel, or null when the data plane is down.
   VpnTunnel? get tunnel => _tunnel;
@@ -169,6 +179,9 @@ class VpnController {
       await service.stop();
     } on VpnException catch (error) {
       _lastError = error.toString();
+    } finally {
+      _tunnel = null;
+      _lastDeliveredFd = null;
     }
   }
 
@@ -207,6 +220,19 @@ class VpnController {
     final nativeStatus = await status();
     if (!nativeStatus.running && _tunnel != null) {
       await _handleStopped(VpnStopReason.destroy);
+    } else if (nativeStatus.running && _tunnel == null) {
+      // Engine restarted/resumed while the Android foreground service kept the
+      // TUN alive: hydrate `_tunnel` so `isConnected` and `disconnect()` work.
+      _tunnel = VpnTunnel(
+        fd: -1,
+        ipv4Cidr: nativeStatus.ipv4Cidr ?? '',
+        ipv6Cidr: nativeStatus.ipv6Cidr,
+        routes: nativeStatus.routes,
+        dns: nativeStatus.dns,
+        mtu: nativeStatus.mtu,
+        instanceId: nativeStatus.instanceId,
+      );
+      _lastStopReason = null;
     }
     return nativeStatus;
   }
@@ -223,6 +249,10 @@ class VpnController {
     return action;
   }
 
+  /// Drains an OS-initiated tunnel restore request persisted before Dart booted.
+  Future<String?> consumePendingRestore() async =>
+      service.consumePendingRestore();
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -230,6 +260,8 @@ class VpnController {
     await _tunFds.close();
     await _stops.close();
     await _tileActions.close();
+    await _restoreRequests.close();
+    await _networkChanges.close();
     await service.dispose();
   }
 
@@ -244,13 +276,23 @@ class VpnController {
         _lastError = message;
       case VpnTileActionEvent(:final action):
         _emitTileAction(action);
+      case VpnRestoreRequested(:final instanceId):
+        if (!_disposed && !_restoreRequests.isClosed) {
+          _restoreRequests.add(instanceId);
+        }
+      case VpnNetworkChanged():
+        if (!_disposed && !_networkChanges.isClosed) {
+          _networkChanges.add(null);
+        }
     }
   }
 
   Future<void> _adopt(VpnTunnel tunnel) async {
     _tunnel = tunnel;
     _lastStopReason = null;
-    await _deliverFd(tunnel.fd);
+    if (tunnel.fd >= 0) {
+      await _deliverFd(tunnel.fd);
+    }
   }
 
   /// Delivers the fd once per tunnel to the core bridge.

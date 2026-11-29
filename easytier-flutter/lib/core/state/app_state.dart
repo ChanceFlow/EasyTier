@@ -4,11 +4,12 @@ import 'package:flutter/material.dart';
 
 import '../client/core_client.dart';
 import '../i18n/i18n.dart';
-import 'log_bus.dart';
 import '../models/models.dart';
+import '../platform/app_directories.dart';
 import '../ui/et_shell.dart';
 import '../vpn/vpn_controller.dart';
 import '../vpn/vpn_service.dart';
+import 'log_bus.dart';
 
 /// App-wide state. One notifier owns the selected instance, the live status and
 /// the event feed; screens read it through [AppScope] and call its methods.
@@ -71,7 +72,9 @@ class AppState extends ChangeNotifier {
   /// Client-side lifecycle log shown in Settings → Client logs.
   final LogBus logs = LogBus();
   bool _polling = false;
-  bool _selfStopping = false;
+  bool _bootstrapping = false;
+  bool _resuming = false;
+  int _expectedSelfStops = 0;
   bool _reconcilingVpn = false;
   bool _disposed = false;
   int _connectGeneration = 0;
@@ -82,6 +85,8 @@ class AppState extends ChangeNotifier {
   Timer? _pollTimer;
   StreamSubscription<NetworkEvent>? _eventSub;
   StreamSubscription<VpnTileAction>? _vpnTileSub;
+  StreamSubscription<String?>? _vpnRestoreSub;
+  StreamSubscription<void>? _vpnNetworkSub;
 
   NetworkInstance? get active {
     for (final instance in instances) {
@@ -99,39 +104,56 @@ class AppState extends ChangeNotifier {
   int get unseenEvents => _unseenEvents;
 
   Future<void> bootstrap() async {
-    _log(LogLevel.info, 'app', 'Client starting');
-    await client.init();
-    _log(LogLevel.info, 'app', 'Transport: ${client.runtimeType}');
-    _eventSub = client.events.listen(_onEvent);
-    _syncStorageWarning();
-    instances = await client.listInstances();
-    _reconcileActiveId();
-    await _reconcileNativeVpn();
-    if (instances.isNotEmpty) {
-      await refresh();
-    }
-    initialized = true;
-    _log(
-      LogLevel.info,
-      'app',
-      'Ready · ${instances.length} network${instances.length == 1 ? '' : 's'} configured',
-    );
-    final store = _storageAware;
-    if (store != null) {
-      final path = store.configStorePath;
-      final warning = store.storageWarning;
+    if (initialized || _bootstrapping || _disposed) return;
+    _bootstrapping = true;
+    try {
+      _log(LogLevel.info, 'app', 'Client starting');
+      await client.init();
+      if (_disposed) return;
+      _log(LogLevel.info, 'app', 'Transport: ${client.runtimeType}');
+      _eventSub = client.events.listen(_onEvent);
+      _syncStorageWarning();
+      instances = await client.listInstances();
+      await refreshBatteryOptimization(notify: false);
+      await _reconcileNativeVpn();
+      _reconcileActiveId();
+      if (instances.isNotEmpty) {
+        await refresh();
+      }
+      if (_disposed) return;
+      initialized = true;
       _log(
-        warning == null ? LogLevel.info : LogLevel.warn,
-        'config',
-        warning == null
-            ? 'Config store: ${path ?? 'unknown'}'
-            : 'Config store problem: $warning',
+        LogLevel.info,
+        'app',
+        'Ready · ${instances.length} network${instances.length == 1 ? '' : 's'} configured',
       );
-    }
-    notifyListeners();
-    final interval = pollInterval;
-    if (interval != null) {
-      _pollTimer ??= Timer.periodic(interval, (_) => refresh());
+      final store = _storageAware;
+      if (store != null) {
+        final path = store.configStorePath;
+        final warning = store.storageWarning;
+        _log(
+          warning == null ? LogLevel.info : LogLevel.warn,
+          'config',
+          warning == null
+              ? 'Config store: ${path ?? 'unknown'}'
+              : 'Config store problem: $warning',
+        );
+      }
+      _notify();
+      final interval = pollInterval;
+      if (interval != null) {
+        _pollTimer ??= Timer.periodic(interval, (_) => refresh());
+      }
+      final vpn = vpnController;
+      if (vpn != null) {
+        final pendingRestore = await vpn.consumePendingRestore();
+        if (pendingRestore != null) {
+          unawaited(_handleRestoreRequest(pendingRestore));
+        }
+        unawaited(vpn.consumeTileAction());
+      }
+    } finally {
+      _bootstrapping = false;
     }
   }
 
@@ -161,6 +183,33 @@ class AppState extends ChangeNotifier {
   /// True only while a teardown is in flight (Home shows "Disconnecting…").
   bool get isDisconnecting => _disconnecting;
   bool _disconnecting = false;
+
+  /// Whether Android exempts this app from battery optimization (Doze/OEM
+  /// background restrictions), or `null` on platforms without that concept.
+  bool? batteryOptimizationExempt;
+
+  /// Whether the user dismissed the in-app battery-restriction tip for this
+  /// session.
+  bool batteryBannerDismissed = false;
+
+  Future<void> refreshBatteryOptimization({bool notify = true}) async {
+    final exempt = await AppDirectories.isIgnoringBatteryOptimizations();
+    if (_disposed || exempt == batteryOptimizationExempt) return;
+    batteryOptimizationExempt = exempt;
+    if (exempt == true) batteryBannerDismissed = false;
+    if (notify) _notify();
+  }
+
+  Future<void> requestBatteryOptimizationExemption() async {
+    await AppDirectories.requestIgnoreBatteryOptimizations();
+    await refreshBatteryOptimization();
+  }
+
+  void dismissBatteryBanner() {
+    if (batteryBannerDismissed) return;
+    batteryBannerDismissed = true;
+    _notify();
+  }
 
   void _syncStorageWarning() {
     final warning = _storageAware?.storageWarning;
@@ -194,52 +243,135 @@ class AppState extends ChangeNotifier {
     _notify();
   }
 
-  void _reconcileActiveId() {
+  void _reconcileActiveId({String? preferredId}) {
     if (instances.isEmpty) {
       activeId = null;
       return;
     }
+    if (preferredId != null &&
+        instances.any((instance) => instance.id == preferredId)) {
+      activeId = preferredId;
+      return;
+    }
     final current = activeId;
     if (current == null || !instances.any((instance) => instance.id == current)) {
-      activeId = instances.first.id;
+      final running = instances.where((instance) => instance.enabled);
+      activeId = running.isNotEmpty ? running.first.id : instances.first.id;
     }
   }
 
-  /// Stops a system VPN tunnel that no core instance backs.
+  /// Synchronizes the native VPN service with the Rust core instances.
   ///
-  /// The Android foreground service outlives the Flutter engine, so a tunnel
-  /// (and its system VPN icon) can still be up after the app restarted while
-  /// the core has no running instance for it. Leaving it would mean the phone
-  /// routes traffic into a dead TUN while the UI shows "not connected".
+  /// Handles all three mismatches that otherwise cause "VPN icon stuck on" or
+  /// "UI shows disconnected while tunnel is running":
+  ///  1. Both native VPN and core instance are running → selects that running
+  ///     instance, hydrates [VpnController.tunnel], and records `_vpnInstanceId`.
+  ///  2. Native VPN is running without a core instance → stops the orphaned VPN.
+  ///  3. Core instance (requiring TUN) is running without native VPN → stops
+  ///     the orphaned core instance so it cannot stay alive behind a dead TUN.
   Future<void> _reconcileNativeVpn() async {
     final controller = vpnController;
-    if (controller == null) return;
+    if (controller == null || busy) return;
     try {
-      final native = await controller.status();
-      if (!native.running) return;
-      final coreIsRunning = instances.any((instance) => instance.enabled);
-      if (coreIsRunning) {
+      final native = await controller.refresh();
+      final runningInstances =
+          instances.where((instance) => instance.enabled).toList();
+
+      if (native.running && runningInstances.isNotEmpty) {
+        final matched = runningInstances.firstWhere(
+          (instance) =>
+              native.instanceId != null && instance.id == native.instanceId,
+          orElse: () => runningInstances.first,
+        );
+        _reconcileActiveId(preferredId: matched.id);
+        _vpnInstanceId = matched.id;
+        _activeVpnRequest ??= VpnRequest(
+          ipv4Cidr: native.ipv4Cidr ?? '',
+          ipv6Cidr: native.ipv6Cidr,
+          routes: native.routes,
+          dns: native.dns,
+          mtu: native.mtu > 0 ? native.mtu : (matched.config.mtu ?? 1300),
+          session: matched.config.networkName,
+          instanceId: matched.id,
+        );
         _log(
           LogLevel.info,
           'tunnel',
-          'System VPN tunnel already up · ${native.ipv4Cidr ?? 'unknown address'}',
+          'System VPN tunnel synced · '
+              '${native.ipv4Cidr ?? matched.config.instanceName}',
         );
         return;
       }
-      _log(
-        LogLevel.warn,
-        'tunnel',
-        'Stopping an orphaned system VPN tunnel '
-        '(${native.ipv4Cidr ?? 'unknown address'})',
-      );
-      _selfStopping = true;
-      try {
-        await controller.disconnect();
-      } finally {
-        _selfStopping = false;
+
+      if (native.running && runningInstances.isEmpty) {
+        _log(
+          LogLevel.warn,
+          'tunnel',
+          'Stopping an orphaned system VPN tunnel '
+          '(${native.ipv4Cidr ?? 'unknown address'})',
+        );
+        _vpnInstanceId = null;
+        _pendingVpnInstanceId = null;
+        _activeVpnRequest = null;
+        await _disconnectVpnQuietly(controller);
+        return;
+      }
+
+      if (!native.running && runningInstances.isNotEmpty && client is TunFdCapable) {
+        var stoppedAny = false;
+        for (final instance in runningInstances) {
+          if (instance.config.noTun) continue;
+          _log(
+            LogLevel.warn,
+            'tunnel',
+            'Stopping core instance "${instance.config.instanceName}" without an active Android VPN',
+          );
+          try {
+            await client.stopInstance(instance.id);
+            stoppedAny = true;
+          } catch (_) {}
+        }
+        if (stoppedAny) {
+          _vpnInstanceId = null;
+          _pendingVpnInstanceId = null;
+          _activeVpnRequest = null;
+          instances = await client.listInstances();
+          _reconcileActiveId();
+          if (activeId != null) {
+            status = InstanceStatus(
+              instanceId: activeId!,
+              phase: ConnectionPhase.stopped,
+            );
+          }
+        }
       }
     } catch (error) {
       _log(LogLevel.warn, 'tunnel', 'VPN reconciliation failed: $error');
+    }
+  }
+
+  /// Re-syncs native VPN, core instances, and battery status when the user
+  /// returns to the app after locking the screen or switching apps.
+  Future<void> onAppResumed() async {
+    if (!initialized || _disposed || _resuming) return;
+    _resuming = true;
+    try {
+      await refreshBatteryOptimization();
+      await reloadInstances();
+      await _reconcileNativeVpn();
+      if (activeId != null && !busy) {
+        await refresh();
+      }
+      final vpn = vpnController;
+      if (vpn != null) {
+        final pendingRestore = await vpn.consumePendingRestore();
+        if (pendingRestore != null) {
+          await _handleRestoreRequest(pendingRestore);
+        }
+        await vpn.consumeTileAction();
+      }
+    } finally {
+      _resuming = false;
     }
   }
 
@@ -252,17 +384,54 @@ class AppState extends ChangeNotifier {
       if (_disposed || activeId != id) return;
       status = collected;
       _notify();
+
       final vpn = vpnController;
-      if (vpn != null && status.phase.isUp) {
-        // Fire-and-forget: a notification hiccup must never break status refresh.
-        unawaited(
-          vpn.updateNotification(
-            rxBps: status.rxBps,
-            txBps: status.txBps,
-            connected: true,
-          ),
-        );
-        await _reconcileVpnIfNeeded(id);
+      if (vpn != null && !busy) {
+        final native = await vpn.refresh();
+        if (_disposed || activeId != id || busy) return;
+        final config = activeConfig;
+        final expectsTun =
+            config != null && !config.noTun && client is TunFdCapable;
+
+        if (native.running &&
+            !status.phase.isUp &&
+            status.phase != ConnectionPhase.connecting &&
+            (native.instanceId == null || native.instanceId == id)) {
+          _log(
+            LogLevel.warn,
+            'tunnel',
+            'Core stopped while Android VPN was active; closing orphaned tunnel',
+          );
+          _vpnInstanceId = null;
+          _pendingVpnInstanceId = null;
+          _activeVpnRequest = null;
+          await _disconnectVpnQuietly(vpn);
+          return;
+        }
+
+        if (status.phase.isUp && expectsTun && !native.running) {
+          _log(
+            LogLevel.warn,
+            'tunnel',
+            'Android VPN disappeared while core was up; tearing down core',
+          );
+          if (_vpnInstanceId != null || status.phase.isUp) {
+            await _onVpnStopped(vpn.lastStopReason ?? VpnStopReason.destroy);
+          }
+          return;
+        }
+
+        if (status.phase.isUp && native.running) {
+          _vpnInstanceId ??= id;
+          unawaited(
+            vpn.updateNotification(
+              rxBps: status.rxBps,
+              txBps: status.txBps,
+              connected: true,
+            ),
+          );
+          await _reconcileVpnIfNeeded(id);
+        }
       }
     } catch (error) {
       // A failed poll is a transport hiccup, not a tunnel failure: record it
@@ -349,12 +518,7 @@ class AppState extends ChangeNotifier {
       if (previousVpnId != null && previousVpnId != instance.id) {
         final vpn = vpnController;
         if (vpn != null && vpn.isConnected) {
-          _selfStopping = true;
-          try {
-            await vpn.disconnect();
-          } finally {
-            _selfStopping = false;
-          }
+          await _disconnectVpnQuietly(vpn);
         }
         try {
           await client.stopInstance(previousVpnId);
@@ -362,6 +526,7 @@ class AppState extends ChangeNotifier {
         _vpnInstanceId = null;
         _activeVpnRequest = null;
       }
+      _expectedSelfStops = 0;
 
       startedId = await client.runInstance(config);
       if (generation != _connectGeneration) {
@@ -428,12 +593,7 @@ class AppState extends ChangeNotifier {
     try {
       final vpn = vpnController;
       if (vpn != null && vpn.isConnected) {
-        _selfStopping = true;
-        try {
-          await vpn.disconnect();
-        } finally {
-          _selfStopping = false;
-        }
+        await _disconnectVpnQuietly(vpn);
       }
       _vpnInstanceId = null;
       _pendingVpnInstanceId = null;
@@ -497,12 +657,7 @@ class AppState extends ChangeNotifier {
     try {
       final vpn = vpnController;
       if (vpn != null && vpn.isConnected) {
-        _selfStopping = true;
-        try {
-          await vpn.disconnect();
-        } finally {
-          _selfStopping = false;
-        }
+        await _disconnectVpnQuietly(vpn);
       }
       // The tunnel belongs to the instance that opened it, which is not
       // necessarily the active profile (the user can switch profiles while a
@@ -546,12 +701,7 @@ class AppState extends ChangeNotifier {
       try {
         final vpn = vpnController;
         if (vpn != null && vpn.isConnected) {
-          _selfStopping = true;
-          try {
-            await vpn.disconnect();
-          } finally {
-            _selfStopping = false;
-          }
+          await _disconnectVpnQuietly(vpn);
         }
         _vpnInstanceId = null;
         _pendingVpnInstanceId = null;
@@ -672,12 +822,7 @@ class AppState extends ChangeNotifier {
       if (ownedTunnel) {
         final vpn = vpnController;
         if (vpn != null && vpn.isConnected) {
-          _selfStopping = true;
-          try {
-            await vpn.disconnect();
-          } finally {
-            _selfStopping = false;
-          }
+          await _disconnectVpnQuietly(vpn);
         }
         _vpnInstanceId = null;
         _pendingVpnInstanceId = null;
@@ -769,8 +914,42 @@ class AppState extends ChangeNotifier {
         unawaited(disconnect());
       }
     });
-    // Drain a quick-settings tap made while the app was not running.
-    unawaited(controller.consumeTileAction());
+    _vpnRestoreSub = controller.restoreRequests.listen((instanceId) {
+      unawaited(_handleRestoreRequest(instanceId));
+    });
+    _vpnNetworkSub = controller.networkChanges.listen((_) {
+      _log(LogLevel.info, 'tunnel', 'Underlying network changed; syncing status');
+      unawaited(refresh());
+    });
+  }
+
+  Future<void> _handleRestoreRequest(String? requestedId) async {
+    if (_disposed || busy || connected || _connecting) return;
+    if (instances.isEmpty) {
+      await reloadInstances();
+    }
+    if (instances.isEmpty) return;
+
+    if (requestedId != null &&
+        requestedId.isNotEmpty &&
+        requestedId != '__last__') {
+      final matched = instances.where(
+        (instance) =>
+            instance.id == requestedId ||
+            instance.config.instanceName == requestedId,
+      );
+      if (matched.isNotEmpty) {
+        activeId = matched.first.id;
+      }
+    }
+    _reconcileActiveId();
+    if (active == null) return;
+    _log(
+      LogLevel.info,
+      'tunnel',
+      'Restoring tunnel after background service restart',
+    );
+    await connect();
   }
 
   /// Starts the Android tunnel after the core instance is up. Static configs
@@ -872,13 +1051,7 @@ class AppState extends ChangeNotifier {
   Future<void> _cleanupFailedConnect(String? startedId) async {
     final controller = vpnController;
     if (controller != null && controller.isConnected) {
-      _selfStopping = true;
-      try {
-        await controller.disconnect();
-      } catch (_) {
-      } finally {
-        _selfStopping = false;
-      }
+      await _disconnectVpnQuietly(controller);
     }
     _vpnInstanceId = null;
     _pendingVpnInstanceId = null;
@@ -887,6 +1060,17 @@ class AppState extends ChangeNotifier {
       try {
         await client.stopInstance(startedId);
       } catch (_) {}
+    }
+  }
+
+  Future<void> _disconnectVpnQuietly(VpnController controller) async {
+    if (controller.isConnected) {
+      _expectedSelfStops++;
+    }
+    try {
+      await controller.disconnect();
+    } catch (_) {
+      if (_expectedSelfStops > 0) _expectedSelfStops--;
     }
   }
 
@@ -967,6 +1151,7 @@ class AppState extends ChangeNotifier {
           : const <String>[],
       mtu: config.mtu ?? 1300,
       session: config.networkName,
+      instanceId: status.instanceId.isNotEmpty ? status.instanceId : null,
     );
   }
 
@@ -1025,7 +1210,12 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _onVpnStopped(VpnStopReason reason) async {
-    if (_selfStopping || reason == VpnStopReason.superseded) return;
+    if (reason == VpnStopReason.superseded) return;
+    if (_expectedSelfStops > 0 &&
+        (reason == VpnStopReason.user || reason == VpnStopReason.destroy)) {
+      _expectedSelfStops--;
+      return;
+    }
     final id = _vpnInstanceId ?? activeId;
     _vpnInstanceId = null;
     _pendingVpnInstanceId = null;
@@ -1034,6 +1224,8 @@ class AppState extends ChangeNotifier {
     final message = switch (reason) {
       VpnStopReason.revoked =>
         'The system VPN slot was taken by another app. Reconnect to restore it.',
+      VpnStopReason.destroy =>
+        'The background VPN service was stopped by the system.',
       VpnStopReason.error => 'The system VPN tunnel failed.',
       _ => null,
     };
@@ -1099,6 +1291,8 @@ class AppState extends ChangeNotifier {
     _pollTimer?.cancel();
     _eventSub?.cancel();
     _vpnTileSub?.cancel();
+    _vpnRestoreSub?.cancel();
+    _vpnNetworkSub?.cancel();
     vpnController?.dispose();
     client.dispose();
     super.dispose();

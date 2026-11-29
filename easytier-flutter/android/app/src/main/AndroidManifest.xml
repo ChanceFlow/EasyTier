@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The Rust core opens peer/RPC sockets from inside this process. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Observe underlying Wi-Fi / cellular changes to keep peers synced. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Android 8+: an active VPN must be backed by a foreground service. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- targetSdk 34+: VpnService has no dedicated foreground-service type, so
@@ -10,10 +12,13 @@
     <!-- Android 13+: without this runtime grant the tunnel still works but the
          ongoing notification (state + rates + Disconnect) is invisible. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Allow the user to exempt the VPN from Doze / OEM background killing
+         (Xiaomi HyperOS/MIUI, OPPO, vivo). Direct APK distribution only. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:label="@string/app_name"
-        android:name="${applicationName}"
+        android:name=".EasyTierApplication"
         android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"
@@ -45,6 +50,7 @@
             android:name=".EasyTierVpnService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="specialUse">

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
@@ -15,13 +17,38 @@ import 'features/settings/settings_page.dart';
 
 /// Root of the Flutter client. The whole app is rebuilt from one [AppState];
 /// screens never construct their own core clients.
-class EasytierApp extends StatelessWidget {
+class EasytierApp extends StatefulWidget {
   const EasytierApp({super.key, required this.state});
 
   final AppState state;
 
   @override
+  State<EasytierApp> createState() => _EasytierAppState();
+}
+
+class _EasytierAppState extends State<EasytierApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(widget.state.onAppResumed());
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final state = widget.state;
     I18n.locale = state.locale;
     return AnimatedBuilder(
       animation: state,

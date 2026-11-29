@@ -83,8 +83,18 @@ class _EmptyThenSaveClient implements CoreClient {
   Future<String?> validateConfig(NetworkConfig config) async => null;
 
   @override
-  Future<InstanceStatus> collectStatus(String id) async =>
-      InstanceStatus(instanceId: id, phase: ConnectionPhase.stopped);
+  Future<InstanceStatus> collectStatus(String id) async {
+    final cfg = configs[id];
+    if (markEnabled && cfg != null) {
+      return InstanceStatus(
+        instanceId: id,
+        phase: ConnectionPhase.connected,
+        virtualIp: cfg.virtualIpv4.isEmpty ? '10.144.0.10' : cfg.virtualIpv4,
+        virtualIpPrefixLength: cfg.networkLength,
+      );
+    }
+    return InstanceStatus(instanceId: id, phase: ConnectionPhase.stopped);
+  }
 
   @override
   Future<String> version() async => '2.6.4-test';

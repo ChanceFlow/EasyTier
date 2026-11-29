@@ -84,24 +84,26 @@ class EasyTierVpnTileService : TileService() {
     }
 
     private fun handleClick() {
-        val desired = if (EasyTierVpnService.isRunning()) ACTION_STOP else ACTION_START
+        val desired = if (EasyTierVpnService.isForegroundAlive()) ACTION_STOP else ACTION_START
         savePendingAction(this, desired)
 
-        // Starting needs the VPN consent grant, which can only be presented
-        // from a visible activity.
+        // Stopping never needs an activity or foreground FGS start, and the
+        // Application-owned engine keeps VpnTileBridge live even after
+        // MainActivity was destroyed. Starting still requires foreground when
+        // VPN consent is missing or Android 12+ background FGS limits apply.
         val consentMissing = desired == ACTION_START && VpnService.prepare(this) != null
+        val canDeliverWithoutUi = desired == ACTION_STOP || MainActivity.isInForeground
 
-        val delivered = MainActivity.isInForeground && VpnTileBridge.dispatch(desired)
+        val delivered = canDeliverWithoutUi && VpnTileBridge.dispatch(desired)
         if (!delivered) {
-            // Nothing can act on the tap right now: surface the app, which
-            // drains the pending action (and shows the consent dialog).
             updateTileState()
             openApp()
             return
         }
 
-        // Delivered to Dart: optimistic feedback while the async start/stop
-        // lands. Without consent the real state is still "not connected".
+        // Delivered to Dart: clear the persisted copy so a later resume does
+        // not replay it, and show optimistic state while async start/stop runs.
+        consumePendingAction(this)
         updateTileState(if (consentMissing) null else desired)
     }
 
@@ -114,7 +116,7 @@ class EasyTierVpnTileService : TileService() {
         val active = when (pendingAction) {
             ACTION_START -> true
             ACTION_STOP -> false
-            else -> EasyTierVpnService.isRunning()
+            else -> EasyTierVpnService.isForegroundAlive()
         }
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

@@ -16,6 +16,7 @@ class _ScriptedTunClient implements CoreClient, TunFdCapable {
   final _events = StreamController<NetworkEvent>.broadcast();
 
   String id = 'inst-1';
+  bool running = false;
   InstanceStatus nextStatus = const InstanceStatus(
     instanceId: 'inst-1',
     phase: ConnectionPhase.stopped,
@@ -30,18 +31,24 @@ class _ScriptedTunClient implements CoreClient, TunFdCapable {
 
   @override
   Future<List<NetworkInstance>> listInstances() async => [
-    NetworkInstance(id: id, config: config, enabled: true),
+    NetworkInstance(
+      id: id,
+      config: config,
+      enabled: running,
+    ),
   ];
 
   @override
   Future<String> runInstance(NetworkConfig config) async {
     runCalls++;
+    running = true;
     return id;
   }
 
   @override
   Future<void> stopInstance(String id) async {
     stopCalls++;
+    running = false;
     nextStatus = InstanceStatus(instanceId: id, phase: ConnectionPhase.stopped);
   }
 
@@ -58,7 +65,9 @@ class _ScriptedTunClient implements CoreClient, TunFdCapable {
   Future<String?> validateConfig(NetworkConfig config) async => null;
 
   @override
-  Future<InstanceStatus> collectStatus(String id) async => nextStatus;
+  Future<InstanceStatus> collectStatus(String id) async => running
+      ? nextStatus
+      : InstanceStatus(instanceId: id, phase: ConnectionPhase.stopped);
 
   @override
   Future<String> version() async => '2.6.4-test';
@@ -465,4 +474,310 @@ void main() {
       expect(state.status.phase, ConnectionPhase.connected);
     });
   });
+
+  group('Android background sync and self-healing', () {
+    test('VpnController.refresh hydrates an already-running native tunnel', () async {
+      final vpnService = FakeVpnService()
+        ..currentTunnel = const VpnTunnel(
+          fd: 11,
+          ipv4Cidr: '10.144.0.10/24',
+          instanceId: 'inst-2',
+        );
+      final controller = VpnController(service: vpnService);
+      addTearDown(controller.dispose);
+
+      expect(controller.isConnected, isFalse);
+      final status = await controller.refresh();
+      expect(status.running, isTrue);
+      expect(controller.isConnected, isTrue);
+
+      await controller.disconnect();
+      expect(vpnService.stopCalls, 1);
+      expect(controller.isConnected, isFalse);
+    });
+
+    test('bootstrap adopts a running 2nd instance and its live VPN tunnel', () async {
+      final client = _MultiInstanceTunClient(
+        instances: [
+          const NetworkInstance(
+            id: 'inst-1',
+            config: NetworkConfig(
+              instanceName: 'net-1',
+              hostname: 'phone',
+              networkName: 'Net 1',
+              dhcp: false,
+              virtualIpv4: '10.144.0.1',
+            ),
+            enabled: false,
+          ),
+          const NetworkInstance(
+            id: 'inst-2',
+            config: NetworkConfig(
+              instanceName: 'redmi',
+              hostname: 'redmi',
+              networkName: 'mynet',
+              dhcp: false,
+              virtualIpv4: '10.144.0.10',
+            ),
+            enabled: true,
+          ),
+        ],
+        statuses: {
+          'inst-1': const InstanceStatus(
+            instanceId: 'inst-1',
+            phase: ConnectionPhase.stopped,
+          ),
+          'inst-2': const InstanceStatus(
+            instanceId: 'inst-2',
+            phase: ConnectionPhase.connected,
+            virtualIp: '10.144.0.10',
+            virtualIpPrefixLength: 24,
+          ),
+        },
+      );
+      final vpnService = FakeVpnService()
+        ..currentTunnel = const VpnTunnel(
+          fd: 9,
+          ipv4Cidr: '10.144.0.10/24',
+          routes: ['10.144.0.0/24'],
+          instanceId: 'inst-2',
+        );
+      final vpn = VpnController(service: vpnService);
+      final state = AppState(client: client, vpn: vpn, pollInterval: null);
+      addTearDown(state.dispose);
+
+      await state.bootstrap();
+
+      expect(state.activeId, 'inst-2');
+      expect(state.connected, isTrue);
+      expect(vpn.isConnected, isTrue);
+      expect(vpnService.stopCalls, 0);
+
+      // Disconnecting tears down BOTH the hydrated VPN and the core instance.
+      await state.disconnect();
+      expect(vpnService.stopCalls, 1);
+      expect(client.stoppedIds, contains('inst-2'));
+    });
+
+    test('bootstrap stops an orphaned core instance when native VPN is down', () async {
+      final client = _MultiInstanceTunClient(
+        instances: [
+          const NetworkInstance(
+            id: 'inst-1',
+            config: NetworkConfig(
+              instanceName: 'redmi',
+              hostname: 'redmi',
+              networkName: 'mynet',
+              dhcp: false,
+              virtualIpv4: '10.144.0.10',
+            ),
+            enabled: true,
+          ),
+        ],
+        statuses: {
+          'inst-1': const InstanceStatus(
+            instanceId: 'inst-1',
+            phase: ConnectionPhase.connected,
+            virtualIp: '10.144.0.10',
+            virtualIpPrefixLength: 24,
+          ),
+        },
+      );
+      final vpnService = FakeVpnService();
+      final state = AppState(
+        client: client,
+        vpn: VpnController(service: vpnService),
+        pollInterval: null,
+      );
+      addTearDown(state.dispose);
+
+      await state.bootstrap();
+
+      expect(client.stoppedIds, ['inst-1']);
+      expect(state.connected, isFalse);
+      expect(state.status.phase, ConnectionPhase.stopped);
+    });
+
+    test('refresh closes orphaned VPN if core stops and stops core if VPN vanishes', () async {
+      const config = NetworkConfig(
+        instanceName: 'redmi',
+        hostname: 'redmi',
+        networkName: 'mynet',
+        dhcp: false,
+        virtualIpv4: '10.144.0.10',
+      );
+      final client = _ScriptedTunClient(config: config)
+        ..nextStatus = const InstanceStatus(
+          instanceId: 'inst-1',
+          phase: ConnectionPhase.connected,
+          virtualIp: '10.144.0.10',
+          virtualIpPrefixLength: 24,
+        );
+      final vpnService = FakeVpnService();
+      final vpn = VpnController(service: vpnService);
+      final state = AppState(
+        client: client,
+        vpn: vpn,
+        pollInterval: null,
+        virtualIpPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(state.dispose);
+
+      await state.bootstrap();
+      await state.connect();
+      expect(vpn.isConnected, isTrue);
+
+      // Simulate native VPN disappearing without delivering a stopped event.
+      vpnService.currentTunnel = null;
+      await state.refresh();
+      expect(client.stopCalls, 1);
+      expect(state.status.phase, ConnectionPhase.error);
+      expect(state.connectError, isNotNull);
+
+      // Re-connect cleanly, then simulate core dying while native VPN stayed up.
+      client.nextStatus = const InstanceStatus(
+        instanceId: 'inst-1',
+        phase: ConnectionPhase.connected,
+        virtualIp: '10.144.0.10',
+        virtualIpPrefixLength: 24,
+      );
+      await state.connect();
+      expect(vpn.isConnected, isTrue);
+
+      client.nextStatus = const InstanceStatus(
+        instanceId: 'inst-1',
+        phase: ConnectionPhase.error,
+        error: 'core crashed',
+      );
+      await state.refresh();
+      expect(vpnService.stopCalls, 1);
+      expect(vpn.isConnected, isFalse);
+    });
+
+    test('pending restore from OS service restart automatically reconnects', () async {
+      const config = NetworkConfig(
+        instanceName: 'redmi',
+        hostname: 'redmi',
+        networkName: 'mynet',
+        dhcp: false,
+        virtualIpv4: '10.144.0.10',
+      );
+      final client = _ScriptedTunClient(config: config)
+        ..nextStatus = const InstanceStatus(
+          instanceId: 'inst-1',
+          phase: ConnectionPhase.stopped,
+        );
+      // Once runInstance is called, core reports connected with IP.
+      final autoClient = _AutoStartTunClient(config: config);
+      final vpnService = FakeVpnService()..pendingRestore = 'inst-1';
+      final vpn = VpnController(service: vpnService);
+      final state = AppState(
+        client: autoClient,
+        vpn: vpn,
+        pollInterval: null,
+        virtualIpPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(state.dispose);
+      await client.dispose();
+
+      await state.bootstrap();
+      // Let the unawaited restore future run to completion.
+      for (var i = 0; i < 10 && !state.connected; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      }
+
+      expect(autoClient.runCalls, 1);
+      expect(vpnService.startCalls, 1);
+      expect(autoClient.attachedFds, [42]);
+      expect(state.connected, isTrue);
+    });
+  });
+}
+
+class _AutoStartTunClient extends _ScriptedTunClient {
+  _AutoStartTunClient({required super.config});
+
+  @override
+  Future<String> runInstance(NetworkConfig config) async {
+    nextStatus = const InstanceStatus(
+      instanceId: 'inst-1',
+      phase: ConnectionPhase.connected,
+      virtualIp: '10.144.0.10',
+      virtualIpPrefixLength: 24,
+    );
+    return super.runInstance(config);
+  }
+}
+
+class _MultiInstanceTunClient implements CoreClient, TunFdCapable {
+  _MultiInstanceTunClient({
+    required List<NetworkInstance> instances,
+    required Map<String, InstanceStatus> statuses,
+  }) : _instances = List<NetworkInstance>.of(instances),
+       _statuses = Map<String, InstanceStatus>.of(statuses);
+
+  final List<NetworkInstance> _instances;
+  final Map<String, InstanceStatus> _statuses;
+  final List<String> stoppedIds = <String>[];
+  final _events = StreamController<NetworkEvent>.broadcast();
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<List<NetworkInstance>> listInstances() async =>
+      List<NetworkInstance>.unmodifiable(_instances);
+
+  @override
+  Future<String> runInstance(NetworkConfig config) async {
+    final match = _instances.firstWhere(
+      (inst) => inst.config.instanceName == config.instanceName,
+    );
+    return match.id;
+  }
+
+  @override
+  Future<void> stopInstance(String id) async {
+    stoppedIds.add(id);
+    final idx = _instances.indexWhere((inst) => inst.id == id);
+    if (idx >= 0) {
+      _instances[idx] = _instances[idx].copyWith(enabled: false);
+    }
+    _statuses[id] = InstanceStatus(
+      instanceId: id,
+      phase: ConnectionPhase.stopped,
+    );
+  }
+
+  @override
+  Future<void> deleteInstance(String id) async {}
+
+  @override
+  Future<void> saveConfig(NetworkConfig config, {String? instanceId}) async {}
+
+  @override
+  Future<NetworkConfig?> getConfig(String id) async => _instances
+      .where((inst) => inst.id == id)
+      .firstOrNull
+      ?.config;
+
+  @override
+  Future<String?> validateConfig(NetworkConfig config) async => null;
+
+  @override
+  Future<InstanceStatus> collectStatus(String id) async =>
+      _statuses[id] ??
+      InstanceStatus(instanceId: id, phase: ConnectionPhase.stopped);
+
+  @override
+  Future<String> version() async => '2.6.4-test';
+
+  @override
+  Stream<NetworkEvent> get events => _events.stream;
+
+  @override
+  Future<void> setTunFd(String instanceId, int fd) async {}
+
+  @override
+  Future<void> dispose() async => _events.close();
 }

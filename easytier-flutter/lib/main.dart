@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'app.dart';
@@ -20,12 +22,12 @@ import 'core/vpn/vpn_service.dart';
 /// controller (the future desktop path creates its own TUN device).
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  enableEtEdgeToEdge();
+  try {
+    enableEtEdgeToEdge();
+  } catch (_) {
+    // Headless background start without an attached Activity yet.
+  }
 
-  // The core persists configurations itself, but inside a mobile sandbox only
-  // the host knows where that may write. Asking first keeps the saved network
-  // list across restarts; without it the client used an unwritable temp path
-  // and looked like it had no networks at all.
   final configDirectory = await AppDirectories.configDirectory();
   final client = await createCoreClient(configDirectory: configDirectory);
 
@@ -34,5 +36,10 @@ Future<void> main() async {
       ? null
       : VpnController(service: vpnService);
 
-  runApp(EasytierApp(state: AppState(client: client, vpn: vpn)));
+  final state = AppState(client: client, vpn: vpn);
+  runApp(EasytierApp(state: state));
+  // Kick off bootstrap without waiting for a UI frame/VSync so a headless
+  // EasyTierApplication start (START_STICKY / Always-on VPN restore) works even
+  // when MainActivity is not open.
+  unawaited(state.bootstrap());
 }

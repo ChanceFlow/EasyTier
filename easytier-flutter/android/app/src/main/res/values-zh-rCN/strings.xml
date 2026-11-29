@@ -8,6 +8,7 @@
     <string name="notification_title_connected">EasyTier · 已连接</string>
     <string name="notification_text_idle">网络空闲 · 隧道守护中</string>
     <string name="notification_text_background">后台运行中 · 隧道保持</string>
+    <string name="notification_text_reconnecting">正在恢复隧道连接…</string>
     <string name="notification_text_rates">↑ %1$s · ↓ %2$s</string>
     <string name="notification_action_open">打开</string>
     <string name="notification_action_disconnect">断开</string>

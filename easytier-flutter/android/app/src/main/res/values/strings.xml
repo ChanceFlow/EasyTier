@@ -11,6 +11,7 @@
     <string name="notification_title_connected">EasyTier · Connected</string>
     <string name="notification_text_idle">Network idle · Tunnel active</string>
     <string name="notification_text_background">Running in background · Tunnel active</string>
+    <string name="notification_text_reconnecting">Restoring tunnel…</string>
     <!-- Platform notification text is single-typeface: rates stay plain even
          though in-app data is set in ET Mono. -->
     <string name="notification_text_rates">↑ %1$s · ↓ %2$s</string>

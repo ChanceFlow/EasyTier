@@ -238,6 +238,38 @@ class HomePage extends StatelessWidget {
       onOpenDevices: () => state.setDestination(EtDestination.devices),
     );
 
+    final showBatteryTip =
+        up &&
+        state.batteryOptimizationExempt == false &&
+        !state.batteryBannerDismissed;
+    final Widget? batteryBanner = showBatteryTip
+        ? EtBanner(
+            key: const Key('home-battery-banner'),
+            tone: EtTone.warn,
+            title: I18n.t('Background restriction active'),
+            message: I18n.t(
+              'Allow unrestricted battery use so the system does not kill the tunnel in the background.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  EtHaptics.selection();
+                  unawaited(state.requestBatteryOptimizationExemption());
+                },
+                child: Text(I18n.t('Allow background')),
+              ),
+              IconButton(
+                icon: const Icon(Symbols.close),
+                tooltip: I18n.t('Dismiss'),
+                onPressed: () {
+                  EtHaptics.selection();
+                  state.dismissBatteryBanner();
+                },
+              ),
+            ],
+          )
+        : null;
+
     return EtPage(
       title: I18n.t('Home'),
       subtitle: networkName,
@@ -250,6 +282,7 @@ class HomePage extends StatelessWidget {
       child: EtScrollBody(
         children: [
           ?banner,
+          ?batteryBanner,
           LayoutBuilder(
             builder: (context, constraints) {
               final wide = constraints.maxWidth >= 900;

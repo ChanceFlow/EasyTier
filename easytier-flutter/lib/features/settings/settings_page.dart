@@ -4,13 +4,14 @@ import '../../core/i18n/i18n.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/client/core_client.dart';
+import '../../core/platform/app_directories.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/theme.dart';
 import '../../core/ui/ui.dart';
 import 'logs_page.dart';
 import 'settings_widgets.dart';
 
-const _appVersion = '2.6.4+14';
+const _appVersion = '2.6.4+15';
 const _logLevels = ['off', 'warn', 'info', 'debug', 'trace'];
 
 /// Settings — global application preferences, core runtime diagnostics, and
@@ -160,6 +161,30 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _batteryRow(AppState state) {
+    final exempt = state.batteryOptimizationExempt == true;
+    return SettingsRow(
+      key: const Key('settings-battery-row'),
+      icon: Symbols.battery_saver,
+      tone: exempt ? EtTone.success : EtTone.warn,
+      title: I18n.t('Background keepalive'),
+      subtitle: exempt
+          ? I18n.t('Battery optimization disabled')
+          : I18n.t('Tap to allow unrestricted background activity'),
+      trailing: EtBadge(
+        label: exempt ? I18n.t('Unrestricted') : I18n.t('Restricted'),
+        tone: exempt ? EtTone.success : EtTone.warn,
+      ),
+      onTap: () {
+        if (exempt) {
+          AppDirectories.openAppSettings();
+        } else {
+          state.requestBatteryOptimizationExemption();
+        }
+      },
+    );
+  }
+
   Widget _coreGroup(AppState state) {
     final p = context.et;
     final hasServer = state.configServerUrl.isNotEmpty;
@@ -208,6 +233,10 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         const SettingsDivider(),
         _storageRow(state),
+        if (state.batteryOptimizationExempt != null) ...[
+          const SettingsDivider(),
+          _batteryRow(state),
+        ],
         const SettingsDivider(),
         MenuAnchor(
           builder: (context, controller, _) => SettingsRow(
