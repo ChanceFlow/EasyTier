@@ -9,7 +9,8 @@ import 'core_client.dart';
 /// It exists for two reasons: the UI can be built, reviewed and golden-tested
 /// without a Rust toolchain; and the transport semantics (async start, status
 /// polling, event push) are pinned down before the FFI client is written.
-class MockCoreClient implements CoreClient {
+class MockCoreClient
+    implements CoreClient, ConfigServerCapable, DiagnosticsCapable {
   MockCoreClient({
     this.startDelay = const Duration(milliseconds: 900),
     DateTime Function()? clock,
@@ -197,6 +198,13 @@ class MockCoreClient implements CoreClient {
                   : math.max(3, p.latencyMs! + _random.nextInt(5) - 2),
               online: p.online,
               lastSeen: p.lastSeen,
+              protocols: p.protocols,
+              rxBytes: p.rxBytes,
+              txBytes: p.txBytes,
+              lossRate: p.lossRate,
+              natType: p.natType,
+              version: p.version,
+              canBeExitNode: p.canBeExitNode,
             ))
         .toList(growable: false);
 
@@ -214,6 +222,11 @@ class MockCoreClient implements CoreClient {
       txBps: tx,
       uptime: sim.connectedAt == null ? Duration.zero : now.difference(sim.connectedAt!),
       peers: peers,
+      myPeerId: '1001',
+      udpNatType: 'Port Restricted',
+      tcpNatType: 'Full Cone',
+      publicIpv4: '203.0.113.42',
+      listeners: sim.instance.config.listenerUrls,
       history: sim.history,
     );
   }
@@ -224,8 +237,53 @@ class MockCoreClient implements CoreClient {
   @override
   Stream<NetworkEvent> get events => _events.stream;
 
+  final _configServerUpdates = StreamController<void>.broadcast();
+  bool _configServerConnected = false;
+  String _coreLogLevel = 'info';
+
   @override
-  Future<void> dispose() async => _events.close();
+  Stream<void> get configServerUpdates => _configServerUpdates.stream;
+
+  @override
+  Future<void> startConfigServer({
+    required String url,
+    required String machineId,
+    String? hostname,
+    bool secureMode = false,
+  }) async {
+    _configServerConnected = url.trim().isNotEmpty;
+  }
+
+  @override
+  Future<void> stopConfigServer() async {
+    _configServerConnected = false;
+  }
+
+  @override
+  bool isConfigServerConnected() => _configServerConnected;
+
+  @override
+  Future<String> dumpRoute(String instanceId) async {
+    final sim = _sims[instanceId];
+    if (sim == null) return '';
+    final lines = <String>[
+      'instance: ${sim.instance.config.instanceName} (log=$_coreLogLevel)',
+      for (final p in sim.peers)
+        'peer=${p.id} host=${p.hostname} ip=${p.ipv4} path=${p.path} proto=${p.protocols.join(",")}',
+    ];
+    return lines.join('\n');
+  }
+
+  @override
+  Future<void> setCoreLogLevel(String level) async {
+    _coreLogLevel = level;
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _configServerUpdates.close();
+    await _events.close();
+  }
 
   NetworkConfig _defaultConfig() => const NetworkConfig(
         instanceName: 'office-mesh',
@@ -238,12 +296,78 @@ class MockCoreClient implements CoreClient {
       );
 
   List<Peer> _seedPeers() => const [
-        Peer(id: 'p1', hostname: 'nas', ipv4: '10.144.0.4', path: 'direct', latencyMs: 8),
-        Peer(id: 'p2', hostname: 'macbook', ipv4: '10.144.0.6', path: 'direct', latencyMs: 14),
-        Peer(id: 'p3', hostname: 'homeserver', ipv4: '10.144.0.9', path: 'direct', latencyMs: 21),
-        Peer(id: 'p4', hostname: 'shenzhen-edge', ipv4: '10.144.0.12', path: 'relay', relayVia: 'nas', latencyMs: 58),
-        Peer(id: 'p5', hostname: 'laptop-old', ipv4: '10.144.0.15', path: 'direct', latencyMs: 9, online: true),
-        Peer(id: 'p6', hostname: 'pi-lab', ipv4: '10.144.0.18', path: 'lost', latencyMs: null, online: false, lastSeen: null),
+        Peer(
+          id: 'p1',
+          hostname: 'nas',
+          ipv4: '10.144.0.4',
+          path: 'direct',
+          latencyMs: 8,
+          protocols: ['udp'],
+          rxBytes: 12800000,
+          txBytes: 4200000,
+          natType: 'Full Cone',
+          version: '2.6.4',
+          canBeExitNode: true,
+        ),
+        Peer(
+          id: 'p2',
+          hostname: 'macbook',
+          ipv4: '10.144.0.6',
+          path: 'direct',
+          latencyMs: 14,
+          protocols: ['wg'],
+          rxBytes: 3400000,
+          txBytes: 1900000,
+          natType: 'Port Restricted',
+          version: '2.6.4',
+        ),
+        Peer(
+          id: 'p3',
+          hostname: 'homeserver',
+          ipv4: '10.144.0.9',
+          path: 'direct',
+          latencyMs: 21,
+          protocols: ['udp', 'tcp'],
+          rxBytes: 850000,
+          txBytes: 320000,
+          natType: 'Full Cone',
+          version: '2.6.4',
+          canBeExitNode: true,
+        ),
+        Peer(
+          id: 'p4',
+          hostname: 'shenzhen-edge',
+          ipv4: '10.144.0.12',
+          path: 'relay',
+          relayVia: 'nas',
+          latencyMs: 58,
+          protocols: ['tcp'],
+          rxBytes: 420000,
+          txBytes: 210000,
+          lossRate: 0.02,
+          natType: 'Symmetric',
+          version: '2.6.4',
+        ),
+        Peer(
+          id: 'p5',
+          hostname: 'laptop-old',
+          ipv4: '10.144.0.15',
+          path: 'direct',
+          latencyMs: 9,
+          online: true,
+          protocols: ['udp'],
+          version: '2.6.4',
+        ),
+        Peer(
+          id: 'p6',
+          hostname: 'pi-lab',
+          ipv4: '10.144.0.18',
+          path: 'lost',
+          latencyMs: null,
+          online: false,
+          lastSeen: null,
+          version: '2.6.3',
+        ),
       ];
 }
 

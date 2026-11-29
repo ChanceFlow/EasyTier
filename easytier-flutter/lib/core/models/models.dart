@@ -36,6 +36,13 @@ class Peer {
     this.online = true,
     this.relayVia,
     this.lastSeen,
+    this.protocols = const <String>[],
+    this.rxBytes = 0,
+    this.txBytes = 0,
+    this.lossRate = 0.0,
+    this.natType,
+    this.version = '',
+    this.canBeExitNode = false,
   });
 
   final String id;
@@ -48,6 +55,25 @@ class Peer {
   final bool online;
   final String? relayVia;
   final DateTime? lastSeen;
+
+  /// Active tunnel protocols (e.g. `udp`, `wg`, `tcp`, `quic`).
+  final List<String> protocols;
+
+  /// Cumulative bytes received/sent on this peer's connections.
+  final int rxBytes;
+  final int txBytes;
+
+  /// Packet loss ratio `0.0..1.0`.
+  final double lossRate;
+
+  /// Remote peer's UDP NAT type label when reported.
+  final String? natType;
+
+  /// EasyTier core version reported by the peer.
+  final String version;
+
+  /// True when the peer advertises `0.0.0.0/0` (exit node capability).
+  final bool canBeExitNode;
 
   String get pathLabel => switch (path) {
     'direct' => 'Direct',
@@ -78,6 +104,12 @@ class InstanceStatus {
     this.uptime = Duration.zero,
     this.peers = const [],
     this.remoteProxyCidrs = const [],
+    this.myPeerId = '',
+    this.udpNatType,
+    this.tcpNatType,
+    this.publicIpv4,
+    this.listeners = const [],
+    this.coreEvents = const [],
     this.error,
     this.history = const [],
   });
@@ -94,6 +126,12 @@ class InstanceStatus {
   final Duration uptime;
   final List<Peer> peers;
   final List<String> remoteProxyCidrs;
+  final String myPeerId;
+  final String? udpNatType;
+  final String? tcpNatType;
+  final String? publicIpv4;
+  final List<String> listeners;
+  final List<String> coreEvents;
   final String? error;
   final List<TrafficSample> history;
 
@@ -118,6 +156,12 @@ class InstanceStatus {
     Duration? uptime,
     List<Peer>? peers,
     List<String>? remoteProxyCidrs,
+    String? myPeerId,
+    String? udpNatType,
+    String? tcpNatType,
+    String? publicIpv4,
+    List<String>? listeners,
+    List<String>? coreEvents,
     String? error,
     List<TrafficSample>? history,
     bool clearError = false,
@@ -135,6 +179,12 @@ class InstanceStatus {
     uptime: uptime ?? this.uptime,
     peers: peers ?? this.peers,
     remoteProxyCidrs: remoteProxyCidrs ?? this.remoteProxyCidrs,
+    myPeerId: myPeerId ?? this.myPeerId,
+    udpNatType: udpNatType ?? this.udpNatType,
+    tcpNatType: tcpNatType ?? this.tcpNatType,
+    publicIpv4: publicIpv4 ?? this.publicIpv4,
+    listeners: listeners ?? this.listeners,
+    coreEvents: coreEvents ?? this.coreEvents,
     error: clearError ? null : (error ?? this.error),
     history: history ?? this.history,
   );
@@ -219,6 +269,14 @@ class NetworkConfig {
     this.p2pOnly = false,
     this.relayAllPeerRpc = false,
     this.enableExitNode = false,
+    this.exitNodes = const [],
+    this.manualRoutes = const [],
+    this.socks5Proxy = '',
+    this.mappedListeners = const [],
+    this.stunServers = const [],
+    this.encryptionAlgorithm = '',
+    this.enableKcpProxy = false,
+    this.enableQuicProxy = false,
     this.proxyCidrs = const [],
     this.portForwards = const [],
     this.aclRules = const [],
@@ -253,6 +311,16 @@ class NetworkConfig {
   final bool relayAllPeerRpc;
   final bool enableExitNode;
 
+  // Client exit routing / SOCKS5 / advanced transport
+  final List<String> exitNodes;
+  final List<String> manualRoutes;
+  final String socks5Proxy;
+  final List<String> mappedListeners;
+  final List<String> stunServers;
+  final String encryptionAlgorithm;
+  final bool enableKcpProxy;
+  final bool enableQuicProxy;
+
   // Port forward / ACL
   final List<String> proxyCidrs;
   final List<PortForward> portForwards;
@@ -283,6 +351,14 @@ class NetworkConfig {
     bool? p2pOnly,
     bool? relayAllPeerRpc,
     bool? enableExitNode,
+    List<String>? exitNodes,
+    List<String>? manualRoutes,
+    String? socks5Proxy,
+    List<String>? mappedListeners,
+    List<String>? stunServers,
+    String? encryptionAlgorithm,
+    bool? enableKcpProxy,
+    bool? enableQuicProxy,
     List<String>? proxyCidrs,
     List<PortForward>? portForwards,
     List<AclRule>? aclRules,
@@ -311,6 +387,14 @@ class NetworkConfig {
     p2pOnly: p2pOnly ?? this.p2pOnly,
     relayAllPeerRpc: relayAllPeerRpc ?? this.relayAllPeerRpc,
     enableExitNode: enableExitNode ?? this.enableExitNode,
+    exitNodes: exitNodes ?? this.exitNodes,
+    manualRoutes: manualRoutes ?? this.manualRoutes,
+    socks5Proxy: socks5Proxy ?? this.socks5Proxy,
+    mappedListeners: mappedListeners ?? this.mappedListeners,
+    stunServers: stunServers ?? this.stunServers,
+    encryptionAlgorithm: encryptionAlgorithm ?? this.encryptionAlgorithm,
+    enableKcpProxy: enableKcpProxy ?? this.enableKcpProxy,
+    enableQuicProxy: enableQuicProxy ?? this.enableQuicProxy,
     proxyCidrs: proxyCidrs ?? this.proxyCidrs,
     portForwards: portForwards ?? this.portForwards,
     aclRules: aclRules ?? this.aclRules,

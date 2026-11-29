@@ -3,16 +3,48 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Host facts and OS background-keepalive helpers that `dart:io` cannot reach
-/// inside a mobile sandbox.
+/// Installed Android application summary for the Split Tunneling picker.
+class InstalledAppInfo {
+  const InstalledAppInfo({
+    required this.packageName,
+    required this.label,
+    required this.isSystem,
+  });
+
+  final String packageName;
+  final String label;
+  final bool isSystem;
+
+  static InstalledAppInfo? fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final pkg = raw['packageName'];
+    final label = raw['label'];
+    if (pkg is! String || pkg.isEmpty) return null;
+    return InstalledAppInfo(
+      packageName: pkg,
+      label: label is String && label.isNotEmpty ? label : pkg,
+      isSystem: raw['isSystem'] == true,
+    );
+  }
+}
+
+/// File contents returned by the native SAF picker (`pickConfigFile`).
+class PickedConfigFile {
+  const PickedConfigFile({required this.name, required this.content});
+
+  final String name;
+  final String content;
+}
+
+/// Host facts, file pickers, and OS background-keepalive helpers that `dart:io`
+/// cannot reach directly inside a mobile sandbox.
 abstract final class AppDirectories {
   static const MethodChannel _channel = MethodChannel(
     'com.kkrainbow.easytier/app',
   );
 
   /// Directory for persisted network configurations, or `null` when the host
-  /// does not expose one (desktop, web, unsupported platform). A `null` result
-  /// lets [FfiCoreClient] keep its own desktop defaults.
+  /// does not expose one (desktop, web, unsupported platform).
   static Future<String?> configDirectory() async {
     if (kIsWeb) return null;
     if (!Platform.isAndroid && !Platform.isIOS) return null;
@@ -43,6 +75,18 @@ abstract final class AppDirectories {
     if (kIsWeb || !Platform.isAndroid) return null;
     try {
       return await _channel.invokeMethod<String>('cacheDir');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Installed app `versionName+versionCode` reported by Android PackageManager.
+  static Future<String?> appVersion() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('appVersion');
     } on MissingPluginException {
       return null;
     } on PlatformException {
@@ -90,5 +134,76 @@ abstract final class AppDirectories {
     } on PlatformException {
       // Same.
     }
+  }
+
+  /// Syncs the "auto-start on device boot" flag to native SharedPreferences so
+  /// `BootAndUpdateReceiver` can restore the tunnel without booting Dart first.
+  static Future<void> setAutoStartOnBoot(bool enabled) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('setAutoStartOnBoot', enabled);
+    } on MissingPluginException {
+      // Non-Android / test environment.
+    } on PlatformException {
+      // Ignore.
+    }
+  }
+
+  /// Reads the current default physical network transport (`wifi`, `cellular`,
+  /// `ethernet`, `other`, `none`).
+  static Future<String?> getNetworkTransport() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('getNetworkTransport');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Enumerates installed Android applications for Split Tunneling selection.
+  static Future<List<InstalledAppInfo>> listInstalledApps() async {
+    if (kIsWeb || !Platform.isAndroid) return const <InstalledAppInfo>[];
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>(
+        'listInstalledApps',
+      );
+      if (raw == null) return const <InstalledAppInfo>[];
+      return raw
+          .map(InstalledAppInfo.fromMap)
+          .whereType<InstalledAppInfo>()
+          .toList(growable: false);
+    } on MissingPluginException {
+      return const <InstalledAppInfo>[];
+    } on PlatformException {
+      return const <InstalledAppInfo>[];
+    }
+  }
+
+  /// Opens the native Android document picker to import a `.toml`/`.conf` file.
+  static Future<PickedConfigFile?> pickConfigFile() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'pickConfigFile',
+    );
+    if (raw == null) return null;
+    final content = raw['content'];
+    if (content is! String) return null;
+    final name = raw['name'] is String ? raw['name'] as String : 'config.toml';
+    return PickedConfigFile(name: name, content: content);
+  }
+
+  /// Opens the native Android save-file dialog to export a `.toml` file.
+  static Future<bool> saveConfigFile({
+    required String fileName,
+    required String content,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    final ok = await _channel.invokeMethod<bool>('saveConfigFile', {
+      'fileName': fileName,
+      'content': content,
+    });
+    return ok == true;
   }
 }

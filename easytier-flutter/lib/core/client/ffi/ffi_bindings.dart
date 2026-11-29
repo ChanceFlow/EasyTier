@@ -125,6 +125,35 @@ typedef SetInstanceEventCallbackDart = int Function(
 typedef ClearInstanceEventCallbackNative = Int32 Function();
 typedef ClearInstanceEventCallbackDart = int Function();
 
+// Config server callback: `void (*)(const char* json, void* user_data)`.
+typedef ConfigServerEventNative = Void Function(Pointer<Void> json, Pointer<Void> userData);
+
+// `start_config_server_client(url, hostname, machine_id, secure_mode, cb, user_data) -> int`
+typedef StartConfigServerClientNative = Int32 Function(
+  Pointer<Char> configServerUrl,
+  Pointer<Char> hostname,
+  Pointer<Char> machineId,
+  Bool secureMode,
+  Pointer<NativeFunction<ConfigServerEventNative>> callback,
+  Pointer<Void> userData,
+);
+typedef StartConfigServerClientDart = int Function(
+  Pointer<Char> configServerUrl,
+  Pointer<Char> hostname,
+  Pointer<Char> machineId,
+  bool secureMode,
+  Pointer<NativeFunction<ConfigServerEventNative>> callback,
+  Pointer<Void> userData,
+);
+
+// `stop_config_server_client() -> int`
+typedef StopConfigServerClientNative = Int32 Function();
+typedef StopConfigServerClientDart = int Function();
+
+// `is_config_server_client_connected() -> int`
+typedef IsConfigServerClientConnectedNative = Int32 Function();
+typedef IsConfigServerClientConnectedDart = int Function();
+
 // ===== Bindings =====
 
 /// Resolved handles for every `easytier-ffi` symbol the Dart client uses.
@@ -179,7 +208,22 @@ final class EasytierFfiBindings {
           .lookupFunction<
             ClearInstanceEventCallbackNative,
             ClearInstanceEventCallbackDart
-          >('clear_instance_event_callback');
+          >('clear_instance_event_callback'),
+      startConfigServerClient = library
+          .lookupFunction<
+            StartConfigServerClientNative,
+            StartConfigServerClientDart
+          >('start_config_server_client'),
+      stopConfigServerClient = library
+          .lookupFunction<
+            StopConfigServerClientNative,
+            StopConfigServerClientDart
+          >('stop_config_server_client'),
+      isConfigServerClientConnected = library
+          .lookupFunction<
+            IsConfigServerClientConnectedNative,
+            IsConfigServerClientConnectedDart
+          >('is_config_server_client_connected');
 
   final ParseConfigDart parseConfig;
   final RunNetworkInstanceDart runNetworkInstance;
@@ -194,6 +238,9 @@ final class EasytierFfiBindings {
   final FreeStringDart freeString;
   final SetInstanceEventCallbackDart setInstanceEventCallback;
   final ClearInstanceEventCallbackDart clearInstanceEventCallback;
+  final StartConfigServerClientDart startConfigServerClient;
+  final StopConfigServerClientDart stopConfigServerClient;
+  final IsConfigServerClientConnectedDart isConfigServerClientConnected;
 
   // ===== String helpers =====
 

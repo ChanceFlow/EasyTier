@@ -579,6 +579,7 @@ class HomeNetworkCard extends StatelessWidget {
     required this.up,
     this.onConfigure,
     this.onCopyIp,
+    this.onInspect,
   });
 
   final String instanceName;
@@ -587,6 +588,7 @@ class HomeNetworkCard extends StatelessWidget {
   final bool up;
   final VoidCallback? onConfigure;
   final VoidCallback? onCopyIp;
+  final VoidCallback? onInspect;
 
   @override
   Widget build(BuildContext context) {
@@ -628,7 +630,13 @@ class HomeNetworkCard extends StatelessWidget {
             endIndent: EtSpace.x4,
             color: p.border.withValues(alpha: 0.5),
           ),
-          _DetailTile(label: I18n.t('Instance'), value: instanceName, mono: true),
+          _DetailTile(
+            label: I18n.t('Instance'),
+            value: instanceName,
+            mono: true,
+            onTap: onInspect,
+            trailingIcon: Symbols.monitoring,
+          ),
           Divider(
             height: 1,
             indent: EtSpace.x4,
@@ -649,12 +657,14 @@ class _DetailTile extends StatelessWidget {
     required this.value,
     this.mono = false,
     this.onTap,
+    this.trailingIcon = Symbols.content_copy,
   });
 
   final String label;
   final String value;
   final bool mono;
   final VoidCallback? onTap;
+  final IconData trailingIcon;
 
   @override
   Widget build(BuildContext context) {
@@ -684,7 +694,7 @@ class _DetailTile extends StatelessWidget {
             ),
             if (onTap != null) ...[
               const SizedBox(width: EtSpace.x1),
-              Icon(Symbols.content_copy, size: 14, color: p.text2),
+              Icon(trailingIcon, size: 14, color: p.text2),
             ],
           ],
         ),
@@ -814,7 +824,10 @@ class HomePeersCard extends StatelessWidget {
                     children: [
                       Text(
                         up
-                            ? '${online.length} of ${peers.length} online'
+                            ? I18n.tv(
+                                '{online} of {total} online',
+                                {'online': '${online.length}', 'total': '${peers.length}'},
+                              )
                             : I18n.t('0 peers'),
                         style: text.bodySmall?.copyWith(color: p.text2),
                       ),
@@ -839,8 +852,8 @@ class HomePeersCard extends StatelessWidget {
               ),
               child: Text(
                 up
-                    ? 'Connected, but no peers yet. Share the network name to invite a device.'
-                    : 'Peers appear here once the tunnel is up.',
+                    ? I18n.t('Connected, but no peers yet. Share the network name to invite a device.')
+                    : I18n.t('Peers appear here once the tunnel is up.'),
                 style: text.bodySmall?.copyWith(color: p.text2),
               ),
             )

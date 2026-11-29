@@ -77,8 +77,8 @@ class VpnController {
       StreamController<VpnTileAction>.broadcast();
   final StreamController<String?> _restoreRequests =
       StreamController<String?>.broadcast();
-  final StreamController<void> _networkChanges =
-      StreamController<void>.broadcast();
+  final StreamController<String?> _networkChanges =
+      StreamController<String?>.broadcast();
 
   /// The core-bridge adapter. Wire either this or [tunFds], not both: both
   /// deliver the same fd for the same tunnel.
@@ -108,8 +108,8 @@ class VpnController {
   /// OS-initiated restore requests (`START_STICKY` / Always-on VPN).
   Stream<String?> get restoreRequests => _restoreRequests.stream;
 
-  /// Default physical network changes observed by the Android VPN service.
-  Stream<void> get networkChanges => _networkChanges.stream;
+  /// Default physical network changes observed by the Android host (`wifi` / `cellular` / ...).
+  Stream<String?> get networkChanges => _networkChanges.stream;
 
   /// The live tunnel, or null when the data plane is down.
   VpnTunnel? get tunnel => _tunnel;
@@ -280,9 +280,9 @@ class VpnController {
         if (!_disposed && !_restoreRequests.isClosed) {
           _restoreRequests.add(instanceId);
         }
-      case VpnNetworkChanged():
+      case VpnNetworkChanged(:final transport):
         if (!_disposed && !_networkChanges.isClosed) {
-          _networkChanges.add(null);
+          _networkChanges.add(transport);
         }
     }
   }

@@ -5,13 +5,18 @@ import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import io.flutter.embedding.engine.FlutterEngine
@@ -19,18 +24,10 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 
 /**
  * Process-wide host bridge owned by [EasyTierApplication].
- *
- * Keeping MethodChannel / EventChannel / notification watchdog / VpnEventBus
- * on the Application-scoped [FlutterEngine] means:
- *  - Closing or swiping [MainActivity] away never drops Dart's event stream or
- *    tears down the Rust core;
- *  - Notification "Disconnect" and QS-tile stop work with no Activity alive;
- *  - `VpnService.prepare()` / `POST_NOTIFICATIONS` / battery dialogs bind to
- *    whichever [MainActivity] is currently attached, without blocking headless
- *    `START_STICKY` restores when consent is already granted.
  */
 internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
 
@@ -43,15 +40,20 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
 
         private const val REQUEST_VPN_CONSENT = 0x5650
         private const val REQUEST_NOTIFICATIONS = 0x5651
+        private const val REQUEST_PICK_CONFIG = 0x5652
+        private const val REQUEST_SAVE_CONFIG = 0x5653
 
         private const val START_TIMEOUT_MS = 10_000L
         private const val NOTIFICATION_WATCHDOG_MS = 15_000L
+        private const val NETWORK_DEBOUNCE_MS = 400L
+        private const val MAX_CONFIG_BYTES = 1024 * 1024 // 1 MiB
 
         private val CIDR = Regex("^[0-9a-fA-F:.]+/\\d{1,3}$")
     }
 
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private var activityRef: WeakReference<Activity>? = null
     private var methodChannel: MethodChannel? = null
@@ -62,8 +64,13 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
     private var pendingPrepareResult: MethodChannel.Result? = null
     private var pendingStartResult: MethodChannel.Result? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var pendingPickFileResult: MethodChannel.Result? = null
+    private var pendingSaveFileResult: MethodChannel.Result? = null
+    private var pendingSaveContent: String? = null
 
     private var lastConnected = false
+    private var appNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastAppTransport: String = "none"
 
     private val startTimeout = Runnable {
         if (pendingStartResult != null) {
@@ -83,6 +90,20 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
         )
     }
 
+    private val emitAppNetworkChange = Runnable {
+        // When the VPN service is established, it emits networkChanged itself.
+        // This bridge-level monitor fills the gap while VPN is disconnected so
+        // Auto-Tunnel can still react to Wi-Fi <-> cellular transitions.
+        if (!EasyTierVpnService.isRunning()) {
+            eventSink?.success(
+                mapOf(
+                    "type" to "networkChanged",
+                    "transport" to lastAppTransport,
+                ),
+            )
+        }
+    }
+
     fun attachEngine(engine: FlutterEngine) {
         if (methodChannel != null) return
         val messenger = engine.dartExecutor.binaryMessenger
@@ -95,6 +116,7 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
         appChannel = MethodChannel(messenger, APP_CHANNEL).apply {
             setMethodCallHandler(::onAppMethodCall)
         }
+        registerAppNetworkMonitor()
     }
 
     fun attachActivity(activity: Activity) {
@@ -112,14 +134,51 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
             pendingPermissionResult = null
             pending.error("cancelled", "activity destroyed while waiting for permission", null)
         }
+        pendingPickFileResult?.let { pending ->
+            pendingPickFileResult = null
+            pending.success(null)
+        }
+        pendingSaveFileResult?.let { pending ->
+            pendingSaveFileResult = null
+            pendingSaveContent = null
+            pending.success(false)
+        }
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode == REQUEST_VPN_CONSENT) {
-            val pending = pendingPrepareResult
-            pendingPrepareResult = null
-            pending?.success(resultCode == Activity.RESULT_OK)
-            return true
+        when (requestCode) {
+            REQUEST_VPN_CONSENT -> {
+                val pending = pendingPrepareResult
+                pendingPrepareResult = null
+                pending?.success(resultCode == Activity.RESULT_OK)
+                return true
+            }
+            REQUEST_PICK_CONFIG -> {
+                val pending = pendingPickFileResult
+                pendingPickFileResult = null
+                if (pending == null) return true
+                val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (uri == null) {
+                    pending.success(null)
+                } else {
+                    readPickedUri(uri, pending)
+                }
+                return true
+            }
+            REQUEST_SAVE_CONFIG -> {
+                val pending = pendingSaveFileResult
+                val content = pendingSaveContent
+                pendingSaveFileResult = null
+                pendingSaveContent = null
+                if (pending == null) return true
+                val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (uri == null || content == null) {
+                    pending.success(false)
+                } else {
+                    writeUri(uri, content, pending)
+                }
+                return true
+            }
         }
         return false
     }
@@ -139,8 +198,48 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
         return false
     }
 
+    private fun registerAppNetworkMonitor() {
+        if (appNetworkCallback != null) return
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        lastAppTransport = EasyTierVpnService.transportOf(cm, cm.activeNetwork)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val next = EasyTierVpnService.transportOf(cm, network)
+                if (next != lastAppTransport) {
+                    lastAppTransport = next
+                    mainHandler.removeCallbacks(emitAppNetworkChange)
+                    mainHandler.postDelayed(emitAppNetworkChange, NETWORK_DEBOUNCE_MS)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val next = EasyTierVpnService.transportOf(cm, network)
+                if (next != lastAppTransport) {
+                    lastAppTransport = next
+                    mainHandler.removeCallbacks(emitAppNetworkChange)
+                    mainHandler.postDelayed(emitAppNetworkChange, NETWORK_DEBOUNCE_MS)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val next = EasyTierVpnService.transportOf(cm, cm.activeNetwork)
+                if (next != lastAppTransport) {
+                    lastAppTransport = next
+                    mainHandler.removeCallbacks(emitAppNetworkChange)
+                    mainHandler.postDelayed(emitAppNetworkChange, NETWORK_DEBOUNCE_MS)
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            appNetworkCallback = callback
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not register app network monitor", t)
+        }
+    }
+
     // ---------------------------------------------------------------------
-    // App channel (sandbox paths + battery optimization keepalive)
+    // App channel (sandbox paths, battery optimization, apps, SAF, version)
     // ---------------------------------------------------------------------
 
     private fun onAppMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -148,13 +247,196 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
             "filesDir" -> result.success(appContext.filesDir.absolutePath)
             "cacheDir" -> result.success(appContext.cacheDir.absolutePath)
             "packageName" -> result.success(appContext.packageName)
+            "appVersion" -> result.success(readAppVersion())
             "isIgnoringBatteryOptimizations" -> result.success(isIgnoringBatteryOptimizations())
             "requestIgnoreBatteryOptimizations" -> result.success(requestIgnoreBatteryOptimizations())
             "openAppSettings" -> {
                 openAppSettings()
                 result.success(null)
             }
+            "getAutoStartOnBoot" -> result.success(VpnStateStore.isAutoStartOnBoot(appContext))
+            "setAutoStartOnBoot" -> {
+                val enabled = call.arguments as? Boolean ?: false
+                VpnStateStore.setAutoStartOnBoot(appContext, enabled)
+                result.success(null)
+            }
+            "getNetworkTransport" -> {
+                val cm = appContext.getSystemService(ConnectivityManager::class.java)
+                val transport = EasyTierVpnService.transportOf(cm, cm?.activeNetwork)
+                lastAppTransport = transport
+                result.success(transport)
+            }
+            "listInstalledApps" -> listInstalledApps(result)
+            "pickConfigFile" -> pickConfigFile(result)
+            "saveConfigFile" -> saveConfigFile(call, result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun readAppVersion(): String? {
+        return try {
+            val pm = appContext.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(appContext.packageName, 0)
+            }
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            val name = info.versionName ?: return null
+            "$name+$code"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun listInstalledApps(result: MethodChannel.Result) {
+        ioExecutor.execute {
+            try {
+                val pm = appContext.packageManager
+                val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledApplications(0)
+                }
+                val rows = apps
+                    .filter { it.packageName != appContext.packageName }
+                    .map { info ->
+                        val label = try {
+                            pm.getApplicationLabel(info).toString().trim()
+                        } catch (_: Throwable) {
+                            info.packageName
+                        }.ifEmpty { info.packageName }
+                        val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        mapOf(
+                            "packageName" to info.packageName,
+                            "label" to label,
+                            "isSystem" to isSystem,
+                        )
+                    }
+                    .sortedBy { (it["label"] as String).lowercase() }
+                mainHandler.post { result.success(rows) }
+            } catch (t: Throwable) {
+                mainHandler.post { result.error("app_list_failed", t.message, null) }
+            }
+        }
+    }
+
+    private fun pickConfigFile(result: MethodChannel.Result) {
+        val activity = activityRef?.get()
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            result.error("need_foreground", "open the app to select a file", null)
+            return
+        }
+        if (pendingPickFileResult != null) {
+            result.error("busy", "another file picker is open", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("text/*", "application/toml", "application/octet-stream"),
+            )
+        }
+        pendingPickFileResult = result
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, REQUEST_PICK_CONFIG)
+        } catch (t: Throwable) {
+            pendingPickFileResult = null
+            result.error("pick_failed", t.message, null)
+        }
+    }
+
+    private fun saveConfigFile(call: MethodCall, result: MethodChannel.Result) {
+        val args = call.arguments as? Map<*, *>
+        val fileName = (args?.get("fileName") as? String)?.trim()?.ifEmpty { null }
+            ?: "easytier.toml"
+        val content = args?.get("content") as? String
+        if (content == null) {
+            result.error("bad_args", "content is required", null)
+            return
+        }
+        val activity = activityRef?.get()
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            result.error("need_foreground", "open the app to save a file", null)
+            return
+        }
+        if (pendingSaveFileResult != null) {
+            result.error("busy", "another save dialog is open", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        pendingSaveFileResult = result
+        pendingSaveContent = content
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, REQUEST_SAVE_CONFIG)
+        } catch (t: Throwable) {
+            pendingSaveFileResult = null
+            pendingSaveContent = null
+            result.error("save_failed", t.message, null)
+        }
+    }
+
+    private fun readPickedUri(uri: Uri, result: MethodChannel.Result) {
+        ioExecutor.execute {
+            try {
+                val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "config.toml"
+                val text = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    val bytes = stream.readBytes()
+                    if (bytes.size > MAX_CONFIG_BYTES) {
+                        throw IllegalStateException("File is larger than 1 MB")
+                    }
+                    bytes.toString(Charsets.UTF_8)
+                } ?: throw IllegalStateException("Could not open selected file")
+                mainHandler.post {
+                    result.success(mapOf("name" to name, "content" to text))
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { result.error("read_failed", t.message, null) }
+            }
+        }
+    }
+
+    private fun writeUri(uri: Uri, content: String, result: MethodChannel.Result) {
+        ioExecutor.execute {
+            try {
+                appContext.contentResolver.openOutputStream(uri, "wt")?.use { stream ->
+                    stream.write(content.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Could not open destination file")
+                mainHandler.post { result.success(true) }
+            } catch (t: Throwable) {
+                mainHandler.post { result.error("write_failed", t.message, null) }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -300,9 +582,21 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
                 EasyTierVpnService.EXTRA_DNS,
                 stringList(args["dns"]),
             )
+            putExtra(
+                EasyTierVpnService.EXTRA_BYPASS_LAN,
+                args["bypassLan"] as? Boolean ?: true,
+            )
+            putExtra(
+                EasyTierVpnService.EXTRA_SPLIT_MODE,
+                (args["splitMode"] as? String)?.trim()?.ifEmpty { null } ?: "all",
+            )
             putStringArrayListExtra(
                 EasyTierVpnService.EXTRA_DISALLOWED_APPLICATIONS,
                 stringList(args["disallowedApplications"]),
+            )
+            putStringArrayListExtra(
+                EasyTierVpnService.EXTRA_ALLOWED_APPLICATIONS,
+                stringList(args["allowedApplications"]),
             )
             putExtra(
                 EasyTierVpnService.EXTRA_MTU,
@@ -321,8 +615,6 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
 
         try {
             if (EasyTierVpnService.isForegroundAlive()) {
-                // Service is already in foreground (route update or restore);
-                // startService avoids Android 12+ background FGS restrictions.
                 appContext.startService(intent)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 appContext.startForegroundService(intent)
@@ -375,6 +667,8 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
             "dns" to (spec?.dns ?: emptyList<String>()),
             "mtu" to (spec?.mtu ?: 0),
             "instanceId" to spec?.instanceId,
+            "isAlwaysOn" to EasyTierVpnService.isAlwaysOnActive(),
+            "isLockdownEnabled" to EasyTierVpnService.isLockdownActive(),
             "lastError" to EasyTierVpnService.lastStartError,
         )
     }
@@ -426,10 +720,6 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
         val list = raw as? List<*> ?: return ArrayList()
         return list.mapNotNull { it as? String }.toCollection(ArrayList())
     }
-
-    // ---------------------------------------------------------------------
-    // EventChannel + service event fan-in
-    // ---------------------------------------------------------------------
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events

@@ -5,25 +5,28 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Persists the user's desired VPN state across OS process restarts.
- *
- * Why: mature Android VPNs (WireGuard, Tailscale, ClashMeta, sing-box) survive
- * two different background pressures:
- *  1. `MainActivity` destroyed while `EasyTierVpnService` lives — handled by
- *     keeping the FlutterEngine + channels in [EasyTierApplication].
- *  2. The whole OS process killed under memory pressure and restarted via
- *     `START_STICKY` or Always-on VPN (`android.net.VpnService`). Without this
- *     store the restarted service receives a null intent and cannot know whether
- *     the user wanted the tunnel up (or which network profile owned it).
- *
- * All writes use synchronous `commit()` because Android may tear down or kill
- * the service immediately after the call returns.
+ * Persists the user's desired VPN state and auto-boot preference across OS
+ * process restarts, device reboots, and in-place APK upgrades.
  */
 internal object VpnStateStore {
     private const val PREFS_NAME = "easytier_vpn_state"
     private const val KEY_WANT_RUNNING = "want_running"
+    private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_SPEC_JSON = "spec_json"
     private const val KEY_PENDING_RESTORE = "pending_restore_instance_id"
+
+    @Synchronized
+    fun setAutoStartOnBoot(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_START_ON_BOOT, enabled)
+            .commit()
+    }
+
+    @Synchronized
+    fun isAutoStartOnBoot(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_START_ON_BOOT, false)
 
     @Synchronized
     fun saveDesired(context: Context, spec: VpnTunnelSpec) {
@@ -35,7 +38,10 @@ internal object VpnStateStore {
             put("mtu", spec.mtu)
             put("session", spec.session)
             put("instanceId", spec.instanceId ?: JSONObject.NULL)
+            put("bypassLan", spec.bypassLan)
+            put("splitMode", spec.splitMode)
             put("disallowedApplications", JSONArray(spec.disallowedApplications))
+            put("allowedApplications", JSONArray(spec.allowedApplications))
         }.toString()
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -46,6 +52,8 @@ internal object VpnStateStore {
 
     @Synchronized
     fun clearDesired(context: Context) {
+        // Keep KEY_SPEC_JSON so auto-start on boot knows which tunnel to bring
+        // back next boot even if the user disconnected before powering off.
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_WANT_RUNNING, false)
@@ -62,7 +70,20 @@ internal object VpnStateStore {
     fun loadDesiredSpec(context: Context): VpnTunnelSpec? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_WANT_RUNNING, false)) return null
-        val raw = prefs.getString(KEY_SPEC_JSON, null) ?: return null
+        return parseSpec(prefs.getString(KEY_SPEC_JSON, null))
+    }
+
+    @Synchronized
+    fun loadAutoBootSpec(context: Context): VpnTunnelSpec? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val shouldStart = prefs.getBoolean(KEY_WANT_RUNNING, false) ||
+            prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
+        if (!shouldStart) return null
+        return parseSpec(prefs.getString(KEY_SPEC_JSON, null))
+    }
+
+    private fun parseSpec(raw: String?): VpnTunnelSpec? {
+        if (raw == null) return null
         return try {
             val obj = JSONObject(raw)
             val ipv4 = obj.optString("ipv4Cidr", "").trim()
@@ -77,7 +98,10 @@ internal object VpnStateStore {
                 session = obj.optString("session", EasyTierVpnService.DEFAULT_SESSION)
                     .ifBlank { EasyTierVpnService.DEFAULT_SESSION },
                 instanceId = obj.optNullableString("instanceId"),
+                bypassLan = obj.optBoolean("bypassLan", true),
+                splitMode = obj.optString("splitMode", "all").ifBlank { "all" },
                 disallowedApplications = obj.optJSONArray("disallowedApplications").toStringList(),
+                allowedApplications = obj.optJSONArray("allowedApplications").toStringList(),
             )
         } catch (_: Throwable) {
             null

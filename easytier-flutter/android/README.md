@@ -67,10 +67,11 @@ is to copy the network's TOML from Config → source editor (`<>`) first.
 | File | Responsibility |
 | --- | --- |
 | `.../EasyTierApplication.kt` | Process-wide `FlutterEngine` cache (`easytier_main`) + `VpnHostBridge` owner, so destroying `MainActivity` never kills Dart/FFI or drops VPN events |
-| `.../VpnHostBridge.kt` | Owns `MethodChannel("com.kkrainbow.easytier/vpn")`, `EventChannel("com.kkrainbow.easytier/vpn/events")`, `MethodChannel("com.kkrainbow.easytier/app")`, notification watchdog, battery optimization helpers, and weak Activity ref |
-| `.../VpnStateStore.kt` | Persists desired tunnel state + `instanceId` across process restarts (`START_STICKY` / Always-on restore) |
-| `.../MainActivity.kt` | Thin UI host attached to the cached `FlutterEngine` (`shouldDestroyEngineWithHost() == false`); forwards permission/consent dialogs |
-| `.../EasyTierVpnService.kt` | Real `android.net.VpnService`: `establish()` → `detachFd()`, foreground service, `START_STICKY` restore, `onTaskRemoved` keepalive, `ConnectivityManager.NetworkCallback`, `onRevoke`, fd ownership/lifecycle |
+| `.../VpnHostBridge.kt` | Owns `MethodChannel("com.kkrainbow.easytier/vpn")`, `EventChannel("com.kkrainbow.easytier/vpn/events")`, `MethodChannel("com.kkrainbow.easytier/app")`, notification watchdog, battery optimization, app enumeration, SAF file import/export, and app network monitor |
+| `.../VpnStateStore.kt` | Persists desired tunnel state, `instanceId`, `autoStartOnBoot`, `bypassLan`, and split-tunnel rules across process restarts, reboots, and APK updates |
+| `.../BootAndUpdateReceiver.kt` | Handles `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / `QUICKBOOT_POWERON` to restore the tunnel after phone reboot or in-place APK update |
+| `.../MainActivity.kt` | Thin UI host attached to the cached `FlutterEngine` (`shouldDestroyEngineWithHost() == false`); forwards permission/consent/SAF dialogs |
+| `.../EasyTierVpnService.kt` | Real `android.net.VpnService`: `establish()` → `detachFd()`, foreground service, `START_STICKY` restore, `onTaskRemoved` keepalive, `ConnectivityManager.NetworkCallback` (`setUnderlyingNetworks` + transport tracking), API 33+ `excludeRoute` LAN bypass, allow/disallow split tunneling, `isAlwaysOn`/`isLockdownEnabled`, `onRevoke` |
 | `.../VpnNotification.kt` | Single source of truth for the ongoing notification (channel id, notification id, copy, actions, rate formatting) |
 | `.../EasyTierVpnTileService.kt` | Quick-settings tile (start/stop; stop works headlessly without opening the app) |
 | `.../VpnEvents.kt` | Process-wide event bus (service → host bridge) and tile → Dart bridge |
@@ -118,6 +119,11 @@ Host facts (`MethodChannel "com.kkrainbow.easytier/app"`):
 | `isIgnoringBatteryOptimizations` | `bool` — whether Android exempts this app from Doze / background kills |
 | `requestIgnoreBatteryOptimizations` | `bool` — launches the system "Ignore battery optimizations" prompt/settings |
 | `openAppSettings` | `null` — opens App Info (OEM autostart / background limits) |
+| `appVersion` | `String?` — `versionName+versionCode` from `PackageManager` |
+| `getAutoStartOnBoot` / `setAutoStartOnBoot` | `bool` / `null` — persists boot auto-restore flag for `BootAndUpdateReceiver` |
+| `getNetworkTransport` | `String` — current physical transport (`wifi` \| `cellular` \| `ethernet` \| `other` \| `none`) |
+| `listInstalledApps` | `List<{packageName, label, isSystem}>` — installed apps for Split Tunneling |
+| `pickConfigFile` / `saveConfigFile` | SAF document picker & saver (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`) |
 
 `start` throws `PlatformException` with `need_prepare` (consent missing),
 `bad_args`, `vpn_busy` (another start/consent request in flight),

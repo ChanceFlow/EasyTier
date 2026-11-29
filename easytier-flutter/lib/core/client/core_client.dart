@@ -67,3 +67,32 @@ abstract interface class StorageAwareCoreClient {
   /// Directory holding the persisted configuration file, once resolved.
   String? get configStorePath;
 }
+
+/// Implemented by transports that can join a managed EasyTier Web Console
+/// (`start_config_server_client` / `stop_config_server_client`).
+abstract interface class ConfigServerCapable {
+  /// Connects to [url] identifying this node as [machineId] and [hostname].
+  Future<void> startConfigServer({
+    required String url,
+    required String machineId,
+    String? hostname,
+    bool secureMode = false,
+  });
+
+  Future<void> stopConfigServer();
+
+  bool isConfigServerConnected();
+
+  /// Fires whenever the remote config server pushed or removed an instance.
+  Stream<void> get configServerUpdates;
+}
+
+/// Implemented by transports exposing runtime JSON-RPC diagnostics & logger
+/// control (`call_json_rpc`).
+abstract interface class DiagnosticsCapable {
+  /// Returns the formatted routing table text for [instanceId].
+  Future<String> dumpRoute(String instanceId);
+
+  /// Updates the core Rust file/console log level (`trace|debug|info|warn|error`).
+  Future<void> setCoreLogLevel(String level);
+}

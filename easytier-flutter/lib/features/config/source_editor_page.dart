@@ -2,14 +2,14 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-
-import '../../core/i18n/i18n.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/config/canonical_toml.dart';
+import '../../core/i18n/i18n.dart';
 import '../../core/models/models.dart';
+import '../../core/platform/app_directories.dart';
 import '../../core/theme/theme.dart';
 import '../../core/ui/ui.dart';
-import '../../core/config/canonical_toml.dart';
 
 /// Full-screen editor for the network configuration as TOML source.
 ///
@@ -82,14 +82,21 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
     );
   }
 
-  /// Copies the source and, on desktop, also writes it to ~/Downloads so the
-  /// file can be edited/shared like a real config file.
   Future<void> _export() async {
     final text = _source;
     await Clipboard.setData(ClipboardData(text: text));
     String? savedPath;
-    if (!kIsWeb &&
-        !Platform.environment.containsKey('FLUTTER_TEST') &&
+    final inTest = Platform.environment.containsKey('FLUTTER_TEST');
+    if (!kIsWeb && !inTest && Platform.isAndroid) {
+      try {
+        final ok = await AppDirectories.saveConfigFile(
+          fileName: 'easytier-${widget.initial.instanceName}.toml',
+          content: text,
+        );
+        if (ok) savedPath = 'file';
+      } catch (_) {}
+    } else if (!kIsWeb &&
+        !inTest &&
         (Platform.isLinux || Platform.isMacOS || Platform.isWindows)) {
       try {
         final home =
@@ -114,13 +121,57 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
         content: Text(
           savedPath == null
               ? I18n.t('Source copied to clipboard.')
-              : 'Saved to $savedPath (also copied).',
+              : savedPath == 'file'
+                  ? I18n.t('Saved file and copied to clipboard.')
+                  : 'Saved to $savedPath (also copied).',
         ),
       ),
     );
   }
 
   Future<void> _import() async {
+    final inTest = Platform.environment.containsKey('FLUTTER_TEST');
+    if (!kIsWeb && !inTest && Platform.isAndroid) {
+      final choice = await showEtSheet<String>(
+        context: context,
+        builder: (sheetCtx) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Symbols.folder_open),
+                title: Text(I18n.t('Import from file')),
+                subtitle: Text(I18n.t('Choose a .toml or .conf file')),
+                onTap: () => Navigator.of(sheetCtx).pop('file'),
+              ),
+              ListTile(
+                leading: const Icon(Symbols.content_paste),
+                title: Text(I18n.t('Import from clipboard')),
+                onTap: () => Navigator.of(sheetCtx).pop('clipboard'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || choice == null) return;
+      if (choice == 'file') {
+        try {
+          final picked = await AppDirectories.pickConfigFile();
+          if (!mounted || picked == null) return;
+          _applyImportedText(picked.content);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('${I18n.t('Imported')}: ${picked.name}')),
+          );
+        } catch (error) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('$error')),
+          );
+        }
+        return;
+      }
+    }
+
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
     if (!mounted) return;
@@ -130,6 +181,10 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
       );
       return;
     }
+    _applyImportedText(text);
+  }
+
+  void _applyImportedText(String text) {
     setState(() {
       _controller.text = text;
       _controller.selection = TextSelection.collapsed(offset: text.length);

@@ -5,13 +5,15 @@ import 'package:flutter/services.dart';
 
 import '../../core/client/core_client.dart';
 import '../../core/platform/app_directories.dart';
+import '../../core/state/app_preferences.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/theme.dart';
 import '../../core/ui/ui.dart';
 import 'logs_page.dart';
 import 'settings_widgets.dart';
+import 'split_tunneling_page.dart';
 
-const _appVersion = '2.6.4+15';
+const _appVersion = '2.6.4+16';
 const _logLevels = ['off', 'warn', 'info', 'debug', 'trace'];
 
 /// Settings — global application preferences, core runtime diagnostics, and
@@ -32,11 +34,13 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   Future<String>? _coreVersion;
+  Future<String?>? _nativeAppVersion;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _coreVersion ??= AppScope.read(context).client.version();
+    _nativeAppVersion ??= AppDirectories.appVersion();
   }
 
   @override
@@ -61,6 +65,10 @@ class _SettingsPageState extends State<SettingsPage> {
                       _appearanceGroup(state),
                       const SizedBox(height: EtSpace.x4),
                       _coreGroup(state),
+                      if (state.batteryOptimizationExempt != null) ...[
+                        const SizedBox(height: EtSpace.x4),
+                        _androidVpnGroup(state),
+                      ],
                       const SizedBox(height: EtSpace.x4),
                       _aboutGroup(),
                     ],
@@ -205,11 +213,16 @@ class _SettingsPageState extends State<SettingsPage> {
         SettingsRow(
           key: const Key('settings-config-server-row'),
           icon: Symbols.cloud_sync,
-          tone: EtTone.info,
+          tone: state.configServerError != null
+              ? EtTone.warn
+              : state.configServerConnected
+              ? EtTone.success
+              : EtTone.info,
           title: I18n.t('Config server'),
-          subtitle: hasServer
-              ? state.configServerUrl
-              : I18n.t('Remote profile sync'),
+          subtitle: state.configServerError ??
+              (hasServer
+                  ? state.configServerUrl
+                  : I18n.t('Remote profile sync')),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -222,7 +235,13 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: EtBadge(
                   key: ValueKey<bool>(hasServer),
                   label: hasServer ? I18n.t('Configured') : I18n.t('Off'),
-                  tone: hasServer ? EtTone.accent : EtTone.neutral,
+                  tone: state.configServerError != null
+                      ? EtTone.warn
+                      : state.configServerConnected
+                      ? EtTone.success
+                      : hasServer
+                      ? EtTone.accent
+                      : EtTone.neutral,
                 ),
               ),
               const SizedBox(width: EtSpace.x1),
@@ -233,10 +252,6 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         const SettingsDivider(),
         _storageRow(state),
-        if (state.batteryOptimizationExempt != null) ...[
-          const SettingsDivider(),
-          _batteryRow(state),
-        ],
         const SettingsDivider(),
         MenuAnchor(
           builder: (context, controller, _) => SettingsRow(
@@ -299,17 +314,130 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _androidVpnGroup(AppState state) {
+    final p = context.et;
+    final splitCount = state.splitTunnelPackages.length;
+    final splitBadge = switch (state.splitTunnelMode) {
+      SplitTunnelMode.all => I18n.t('All'),
+      SplitTunnelMode.exclude => '${I18n.t('Exclude')} ($splitCount)',
+      SplitTunnelMode.include => '${I18n.t('Only selected')} ($splitCount)',
+    };
+    final autoTunnelLabel = switch (state.autoTunnelRule) {
+      AutoTunnelRule.off => I18n.t('Off'),
+      AutoTunnelRule.cellularOnly => I18n.t('Cellular only'),
+      AutoTunnelRule.alwaysOn => I18n.t('Always on'),
+    };
+    return SettingsGroup(
+      title: I18n.t('Android VPN & Automation'),
+      children: [
+        _batteryRow(state),
+        const SettingsDivider(),
+        SettingsRow(
+          key: const Key('settings-split-tunnel-row'),
+          icon: Symbols.apps,
+          tone: EtTone.info,
+          title: I18n.t('Split tunneling'),
+          subtitle: I18n.t('Choose which apps use or bypass EasyTier'),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              EtBadge(
+                label: splitBadge,
+                tone: state.splitTunnelMode == SplitTunnelMode.all
+                    ? EtTone.neutral
+                    : EtTone.accent,
+              ),
+              const SizedBox(width: EtSpace.x1),
+              Icon(Symbols.chevron_right, size: 18, color: p.text2),
+            ],
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const SplitTunnelingPage(),
+            ),
+          ),
+        ),
+        const SettingsDivider(),
+        SwitchListTile.adaptive(
+          key: const Key('settings-bypass-lan-switch'),
+          secondary: const EtIconBadge(icon: Symbols.lan, tone: EtTone.accent),
+          title: Text(I18n.t('Bypass local LAN')),
+          subtitle: Text(
+            I18n.t('Keep local subnets direct when using an exit node'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.text2),
+          ),
+          value: state.bypassLan,
+          onChanged: state.setBypassLan,
+        ),
+        const SettingsDivider(),
+        SwitchListTile.adaptive(
+          key: const Key('settings-boot-switch'),
+          secondary: const EtIconBadge(
+            icon: Symbols.power_settings_new,
+            tone: EtTone.success,
+          ),
+          title: Text(I18n.t('Auto-start on boot')),
+          subtitle: Text(
+            I18n.t('Restore tunnel after phone reboot or APK update'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.text2),
+          ),
+          value: state.autoStartOnBoot,
+          onChanged: state.setAutoStartOnBoot,
+        ),
+        const SettingsDivider(),
+        MenuAnchor(
+          builder: (context, controller, _) => SettingsRow(
+            key: const Key('settings-auto-tunnel-row'),
+            icon: Symbols.cell_wifi,
+            tone: EtTone.tertiary,
+            title: I18n.t('Auto-tunnel'),
+            subtitle: I18n.t('Automatically connect or pause by network type'),
+            trailing: SettingsMonoChip(
+              text: autoTunnelLabel,
+              icon: Symbols.expand_more,
+            ),
+            onTap: () =>
+                controller.isOpen ? controller.close() : controller.open(),
+          ),
+          menuChildren: [
+            for (final rule in AutoTunnelRule.values)
+              MenuItemButton(
+                onPressed: () => state.setAutoTunnelRule(rule),
+                leadingIcon: Icon(
+                  state.autoTunnelRule == rule
+                      ? Symbols.check_circle
+                      : Symbols.radio_button_unchecked,
+                  size: 16,
+                  color: state.autoTunnelRule == rule ? p.accent : p.text2,
+                ),
+                child: Text(
+                  switch (rule) {
+                    AutoTunnelRule.off => I18n.t('Off'),
+                    AutoTunnelRule.cellularOnly => I18n.t('Cellular only'),
+                    AutoTunnelRule.alwaysOn => I18n.t('Always on'),
+                  },
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _aboutGroup() {
     final p = context.et;
     return SettingsGroup(
       title: I18n.t('About'),
       children: [
-        SettingsRow(
-          icon: Symbols.verified_user,
-          tone: EtTone.accent,
-          title: I18n.t('App version'),
-          subtitle: I18n.t('Flutter client'),
-          trailing: SettingsMonoChip(text: _appVersion),
+        FutureBuilder<String?>(
+          future: _nativeAppVersion,
+          builder: (context, snapshot) => SettingsRow(
+            icon: Symbols.verified_user,
+            tone: EtTone.accent,
+            title: I18n.t('App version'),
+            subtitle: I18n.t('Flutter client'),
+            trailing: SettingsMonoChip(text: snapshot.data ?? _appVersion),
+          ),
         ),
         const SettingsDivider(),
         FutureBuilder<String>(
@@ -393,7 +521,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                         Text(
-                          'Pull managed network profiles from a self-hosted server',
+                          I18n.t('Pull managed network profiles from a self-hosted server'),
                           style: text.bodySmall?.copyWith(color: p.text2),
                         ),
                       ],
@@ -401,7 +529,32 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ],
               ),
-              const SizedBox(height: EtSpace.x4),
+              if (state.machineId.isNotEmpty) ...[
+                const SizedBox(height: EtSpace.x3),
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    I18n.t('Machine ID'),
+                    style: text.labelMedium?.copyWith(color: p.text2),
+                  ),
+                  subtitle: Text(
+                    state.machineId,
+                    style: EtText.mono(size: EtType.caption, color: p.text),
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Symbols.content_copy, size: 18),
+                    tooltip: I18n.t('Copy'),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: state.machineId));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(I18n.t('Machine ID copied'))),
+                      );
+                    },
+                  ),
+                ),
+              ],
+              const SizedBox(height: EtSpace.x3),
               EtTextField(
                 key: const Key('settings-config-server-input'),
                 label: 'Server URL',
@@ -438,7 +591,7 @@ class _SettingsPageState extends State<SettingsPage> {
       },
     );
     if (saved != null && mounted) {
-      state.setConfigServerUrl(saved);
+      await state.setConfigServerUrl(saved);
     }
   }
 }

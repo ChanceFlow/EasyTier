@@ -103,7 +103,10 @@ class VpnRequest {
     this.mtu = 1300,
     this.session = 'EasyTier',
     this.instanceId,
+    this.bypassLan = true,
+    this.splitMode = 'all',
     this.disallowedApplications = const <String>[],
+    this.allowedApplications = const <String>[],
   });
 
   /// Tunnel address in CIDR notation, e.g. `10.144.0.2/24`.
@@ -129,9 +132,19 @@ class VpnRequest {
   /// Core network instance id owning this tunnel (used to reconcile on resume).
   final String? instanceId;
 
-  /// Extra packages excluded from the tunnel. This app's own package is always
-  /// excluded natively (peer/RPC sockets must not loop back into the TUN).
+  /// When `0.0.0.0/0` (exit node) is active, exclude local RFC1918/link-local
+  /// LAN subnets on Android 13+ so local routers/printers/NAS remain reachable.
+  final bool bypassLan;
+
+  /// Per-app routing mode: `all` | `exclude` | `include`.
+  final String splitMode;
+
+  /// Packages excluded when [splitMode] is `exclude`. This app's own package
+  /// is always excluded natively so core sockets do not loop back into TUN.
   final List<String> disallowedApplications;
+
+  /// Packages allowed when [splitMode] is `include`.
+  final List<String> allowedApplications;
 
   Map<String, Object?> toMap() => <String, Object?>{
     'ipv4Cidr': ipv4Cidr,
@@ -141,12 +154,15 @@ class VpnRequest {
     'mtu': mtu,
     'session': session,
     if (instanceId != null) 'instanceId': instanceId,
+    'bypassLan': bypassLan,
+    'splitMode': splitMode,
     'disallowedApplications': disallowedApplications,
+    'allowedApplications': allowedApplications,
   };
 
   @override
   String toString() =>
-      'VpnRequest(ipv4: $ipv4Cidr, routes: $routes, dns: $dns, mtu: $mtu)';
+      'VpnRequest(ipv4: $ipv4Cidr, routes: $routes, dns: $dns, mtu: $mtu, split: $splitMode)';
 }
 
 /// One established Android TUN.
@@ -215,6 +231,8 @@ class VpnStatus {
     this.dns = const <String>[],
     this.mtu = 0,
     this.instanceId,
+    this.isAlwaysOn = false,
+    this.isLockdownEnabled = false,
     this.lastError,
   });
 
@@ -225,6 +243,8 @@ class VpnStatus {
   final List<String> dns;
   final int mtu;
   final String? instanceId;
+  final bool isAlwaysOn;
+  final bool isLockdownEnabled;
 
   /// Last native `establish()`/start failure, if any.
   final String? lastError;
@@ -237,6 +257,8 @@ class VpnStatus {
     dns: _stringList(map['dns']),
     mtu: map['mtu'] as int? ?? 0,
     instanceId: map['instanceId'] as String?,
+    isAlwaysOn: map['isAlwaysOn'] == true,
+    isLockdownEnabled: map['isLockdownEnabled'] == true,
     lastError: map['lastError'] as String?,
   );
 
@@ -299,7 +321,7 @@ sealed class VpnEvent {
           ipv4Cidr: raw['ipv4Cidr'] as String?,
         );
       case 'networkChanged':
-        return const VpnNetworkChanged();
+        return VpnNetworkChanged(transport: raw['transport'] as String?);
       default:
         return null;
     }
@@ -348,7 +370,9 @@ final class VpnRestoreRequested extends VpnEvent {
 
 /// Underlying physical network (Wi-Fi / cellular) changed on Android.
 final class VpnNetworkChanged extends VpnEvent {
-  const VpnNetworkChanged();
+  const VpnNetworkChanged({this.transport});
+
+  final String? transport;
 }
 
 /// The VPN seam. Two implementations ship here: [MethodChannelVpnService]
@@ -692,6 +716,9 @@ class FakeVpnService extends VpnService {
     emitStopped(VpnStopReason.user);
   }
 
+  bool isAlwaysOn = false;
+  bool isLockdownEnabled = false;
+
   @override
   Future<VpnStatus> status() async => VpnStatus(
     running: currentTunnel != null,
@@ -701,6 +728,8 @@ class FakeVpnService extends VpnService {
     dns: currentTunnel?.dns ?? const <String>[],
     mtu: currentTunnel?.mtu ?? 0,
     instanceId: currentTunnel?.instanceId,
+    isAlwaysOn: isAlwaysOn,
+    isLockdownEnabled: isLockdownEnabled,
   );
 
   @override
@@ -713,7 +742,8 @@ class FakeVpnService extends VpnService {
   void emitRestore(String? instanceId) =>
       _emit(VpnRestoreRequested(instanceId: instanceId));
 
-  void emitNetworkChanged() => _emit(const VpnNetworkChanged());
+  void emitNetworkChanged({String? transport}) =>
+      _emit(VpnNetworkChanged(transport: transport));
 
   @override
   Future<void> updateNotification({

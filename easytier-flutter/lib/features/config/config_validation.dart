@@ -14,6 +14,10 @@ abstract final class ConfigField {
   static const listenerUrls = 'listenerUrls';
   static const mtu = 'mtu';
   static const devName = 'devName';
+  static const exitNodes = 'exitNodes';
+  static const manualRoutes = 'manualRoutes';
+  static const socks5Proxy = 'socks5Proxy';
+  static const mappedListeners = 'mappedListeners';
   static const proxyCidrs = 'proxyCidrs';
   static const portForwards = 'portForwards';
   static const aclRules = 'aclRules';
@@ -41,6 +45,10 @@ const List<String> kConfigFieldOrder = [
   ConfigField.listenerUrls,
   ConfigField.mtu,
   ConfigField.devName,
+  ConfigField.exitNodes,
+  ConfigField.manualRoutes,
+  ConfigField.socks5Proxy,
+  ConfigField.mappedListeners,
   ConfigField.proxyCidrs,
   ConfigField.portForwards,
   ConfigField.aclRules,
@@ -58,6 +66,10 @@ const Map<String, String> kConfigFieldLabels = {
   ConfigField.listenerUrls: 'Listener URLs',
   ConfigField.mtu: 'MTU',
   ConfigField.devName: 'Device name',
+  ConfigField.exitNodes: 'Exit nodes',
+  ConfigField.manualRoutes: 'Manual routes',
+  ConfigField.socks5Proxy: 'SOCKS5 proxy',
+  ConfigField.mappedListeners: 'Mapped listeners',
   ConfigField.proxyCidrs: 'Proxy networks',
   ConfigField.portForwards: 'Port forwards',
   ConfigField.aclRules: 'ACL rules',
@@ -75,6 +87,10 @@ const Map<String, int> kConfigFieldSection = {
   ConfigField.listenerUrls: ConfigSectionIndex.basic,
   ConfigField.mtu: ConfigSectionIndex.advanced,
   ConfigField.devName: ConfigSectionIndex.advanced,
+  ConfigField.exitNodes: ConfigSectionIndex.advanced,
+  ConfigField.manualRoutes: ConfigSectionIndex.advanced,
+  ConfigField.socks5Proxy: ConfigSectionIndex.advanced,
+  ConfigField.mappedListeners: ConfigSectionIndex.advanced,
   ConfigField.proxyCidrs: ConfigSectionIndex.portForward,
   ConfigField.portForwards: ConfigSectionIndex.portForward,
   ConfigField.aclRules: ConfigSectionIndex.acl,
@@ -415,6 +431,17 @@ Map<String, String> validateNetworkConfigFields(
     validateMtuText(mtuText ?? (config.mtu?.toString() ?? '')),
   );
   check(ConfigField.devName, validateDeviceName(config.devName));
+  check(ConfigField.exitNodes, validateExitNodes(config.exitNodes));
+  check(
+    ConfigField.manualRoutes,
+    validateCidrLines(
+      config.manualRoutes,
+      label: 'route',
+      requirePrefix: true,
+    ),
+  );
+  check(ConfigField.socks5Proxy, validateSocks5Proxy(config.socks5Proxy));
+  check(ConfigField.mappedListeners, validateUrlLines(config.mappedListeners));
   check(
     ConfigField.proxyCidrs,
     validateCidrLines(
@@ -495,9 +522,41 @@ bool configEquals(NetworkConfig a, NetworkConfig b) =>
     a.p2pOnly == b.p2pOnly &&
     a.relayAllPeerRpc == b.relayAllPeerRpc &&
     a.enableExitNode == b.enableExitNode &&
+    _listEquals(a.exitNodes, b.exitNodes) &&
+    _listEquals(a.manualRoutes, b.manualRoutes) &&
+    a.socks5Proxy == b.socks5Proxy &&
+    _listEquals(a.mappedListeners, b.mappedListeners) &&
+    _listEquals(a.stunServers, b.stunServers) &&
+    a.encryptionAlgorithm == b.encryptionAlgorithm &&
+    a.enableKcpProxy == b.enableKcpProxy &&
+    a.enableQuicProxy == b.enableQuicProxy &&
     _listEquals(a.proxyCidrs, b.proxyCidrs) &&
     _portForwardsEqual(a.portForwards, b.portForwards) &&
     _aclRulesEqual(a.aclRules, b.aclRules);
+
+String? validateExitNodes(List<String> nodes) {
+  for (var i = 0; i < nodes.length; i++) {
+    final problem = _ipv4Problem(nodes[i]);
+    if (problem != null) return 'Line ${i + 1}: $problem';
+  }
+  return null;
+}
+
+String? validateSocks5Proxy(String raw) {
+  final value = raw.trim();
+  if (value.isEmpty) return null;
+  if (!value.startsWith('socks5://')) {
+    return 'SOCKS5 proxy must start with socks5://, e.g. socks5://127.0.0.1:1080.';
+  }
+  final rest = value.substring('socks5://'.length);
+  final colon = rest.lastIndexOf(':');
+  if (colon <= 0) return 'SOCKS5 proxy needs host:port after socks5://.';
+  final port = int.tryParse(rest.substring(colon + 1));
+  if (port == null || port < 1 || port > 65535) {
+    return 'SOCKS5 proxy port must be in 1–65535.';
+  }
+  return null;
+}
 
 bool _listEquals<T>(List<T> a, List<T> b) {
   if (identical(a, b)) return true;

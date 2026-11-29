@@ -275,7 +275,7 @@ void main() {
     final editorField = find.byKey(const Key('source-editor-field'));
     await tester.enterText(
       editorField,
-      'instance_name = "office-mesh"\nroutes = ["10.0.0.0/8"]\n',
+      'instance_name = "office-mesh"\nrpc_portal = "0.0.0.0:15888"\n',
     );
     await pumpFrames(tester, frames: 12);
     expect(find.textContaining('1 unsupported field'), findsOneWidget);

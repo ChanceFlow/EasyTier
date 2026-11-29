@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'app.dart';
 import 'core/client/client_factory.dart';
 import 'core/platform/app_directories.dart';
+import 'core/state/app_preferences.dart';
 import 'core/state/app_state.dart';
 import 'core/system_ui.dart';
 import 'core/vpn/vpn_controller.dart';
@@ -36,7 +37,11 @@ Future<void> main() async {
       ? null
       : VpnController(service: vpnService);
 
-  final state = AppState(client: client, vpn: vpn);
+  final state = AppState(
+    client: client,
+    vpn: vpn,
+    preferencesStore: FileAppPreferencesStore(directory: configDirectory),
+  );
   runApp(EasytierApp(state: state));
   // Kick off bootstrap without waiting for a UI frame/VSync so a headless
   // EasyTierApplication start (START_STICKY / Always-on VPN restore) works even

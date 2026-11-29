@@ -4,18 +4,12 @@ import '../../core/models/models.dart';
 import 'config_validation.dart';
 
 /// The editable draft of one [NetworkConfig].
-///
-/// Text fields live in [TextEditingController]s so typing never rebuilds the
-/// model mid-keystroke; booleans, enums and the list fields live in [values].
-/// [config] recombines both into a fresh [NetworkConfig] — the live state is
-/// never mutated, which keeps "Reset" and "unsaved changes" honest.
 class ConfigForm {
   ConfigForm(NetworkConfig initial) : values = initial {
     reseed(initial);
   }
 
-  /// Boolean, enum and list fields. Its text fields are stale on purpose: the
-  /// controllers below are the only source of truth for text.
+  /// Boolean, enum and list fields.
   NetworkConfig values;
 
   final TextEditingController instanceName = TextEditingController();
@@ -27,6 +21,11 @@ class ConfigForm {
   final TextEditingController listenerUrls = TextEditingController();
   final TextEditingController mtu = TextEditingController();
   final TextEditingController devName = TextEditingController();
+  final TextEditingController exitNodes = TextEditingController();
+  final TextEditingController manualRoutes = TextEditingController();
+  final TextEditingController socks5Proxy = TextEditingController();
+  final TextEditingController mappedListeners = TextEditingController();
+  final TextEditingController stunServers = TextEditingController();
   final TextEditingController proxyCidrs = TextEditingController();
 
   bool _disposed = false;
@@ -56,13 +55,19 @@ class ConfigForm {
     p2pOnly: values.p2pOnly,
     relayAllPeerRpc: values.relayAllPeerRpc,
     enableExitNode: values.enableExitNode,
+    exitNodes: _lines(exitNodes.text),
+    manualRoutes: _lines(manualRoutes.text),
+    socks5Proxy: socks5Proxy.text.trim(),
+    mappedListeners: _lines(mappedListeners.text),
+    stunServers: _lines(stunServers.text),
+    encryptionAlgorithm: values.encryptionAlgorithm,
+    enableKcpProxy: values.enableKcpProxy,
+    enableQuicProxy: values.enableQuicProxy,
     proxyCidrs: _lines(proxyCidrs.text),
     portForwards: values.portForwards,
     aclRules: values.aclRules,
   );
 
-  /// Replaces the draft with [next], keeping the same controller instances so
-  /// field focus and undo history are not thrown away unnecessarily.
   void reseed(NetworkConfig next) {
     values = next;
     instanceName.text = next.instanceName;
@@ -74,10 +79,14 @@ class ConfigForm {
     listenerUrls.text = next.listenerUrls.join('\n');
     mtu.text = next.mtu?.toString() ?? '';
     devName.text = next.devName;
+    exitNodes.text = next.exitNodes.join('\n');
+    manualRoutes.text = next.manualRoutes.join('\n');
+    socks5Proxy.text = next.socks5Proxy;
+    mappedListeners.text = next.mappedListeners.join('\n');
+    stunServers.text = next.stunServers.join('\n');
     proxyCidrs.text = next.proxyCidrs.join('\n');
   }
 
-  /// Applies a change to a non-text field (switch, dropdown, list row).
   void updateValues(NetworkConfig next) {
     values = next;
   }
@@ -91,8 +100,6 @@ class ConfigForm {
     return int.tryParse(text);
   }
 
-  /// Disposing is idempotent: a retired draft may be disposed by the next
-  /// frame after the widget tree has detached from its controllers.
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -105,6 +112,11 @@ class ConfigForm {
     listenerUrls.dispose();
     mtu.dispose();
     devName.dispose();
+    exitNodes.dispose();
+    manualRoutes.dispose();
+    socks5Proxy.dispose();
+    mappedListeners.dispose();
+    stunServers.dispose();
     proxyCidrs.dispose();
   }
 }

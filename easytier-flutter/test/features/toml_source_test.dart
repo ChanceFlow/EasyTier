@@ -92,13 +92,13 @@ void main() {
 
   test('fields the UI cannot model block Apply instead of being dropped', () {
     final result = parseConfigToml(
-      'routes = ["10.0.0.0/8 via 0.0.0.0"]\n',
+      'rpc_portal = "0.0.0.0:15888"\n',
       base: _full,
     );
 
     expect(result.ok, isTrue);
     expect(result.hasUnsupportedFields, isTrue);
-    expect(result.unsupported.single.message, contains('routes'));
+    expect(result.unsupported.single.message, contains('rpc_portal'));
   });
 
   test('syntax errors name the offending line and block the result', () {

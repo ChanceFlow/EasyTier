@@ -74,7 +74,7 @@ class _LogsPageState extends State<LogsPage> {
               ),
             ),
             Text(
-              'This device · Dart layer',
+              I18n.t('This device · Dart layer'),
               style: EtText.ui(size: EtType.caption, color: p.text2),
             ),
           ],

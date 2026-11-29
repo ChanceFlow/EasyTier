@@ -62,6 +62,21 @@ String encodeConfigToml(NetworkConfig config, {required String instanceId}) {
     line('ipv4 = ${_str('${config.virtualIpv4.trim()}/${config.networkLength}')}');
   }
   line('listeners = [${config.listenerUrls.map(_str).join(', ')}]');
+  if (config.exitNodes.isNotEmpty) {
+    line('exit_nodes = [${config.exitNodes.map(_str).join(', ')}]');
+  }
+  if (config.manualRoutes.isNotEmpty) {
+    line('routes = [${config.manualRoutes.map(_str).join(', ')}]');
+  }
+  if (config.socks5Proxy.trim().isNotEmpty) {
+    line('socks5_proxy = ${_str(config.socks5Proxy.trim())}');
+  }
+  if (config.mappedListeners.isNotEmpty) {
+    line('mapped_listeners = [${config.mappedListeners.map(_str).join(', ')}]');
+  }
+  if (config.stunServers.isNotEmpty) {
+    line('stun_servers = [${config.stunServers.map(_str).join(', ')}]');
+  }
 
   for (final peer in config.peerUrls) {
     if (peer.trim().isEmpty) continue;
@@ -103,6 +118,15 @@ String encodeConfigToml(NetworkConfig config, {required String instanceId}) {
   line('p2p_only = ${config.p2pOnly}');
   line('relay_all_peer_rpc = ${config.relayAllPeerRpc}');
   line('enable_exit_node = ${config.enableExitNode}');
+  if (config.encryptionAlgorithm.trim().isNotEmpty) {
+    line('encryption_algorithm = ${_str(config.encryptionAlgorithm.trim())}');
+  }
+  if (config.enableKcpProxy) {
+    line('enable_kcp_proxy = true');
+  }
+  if (config.enableQuicProxy) {
+    line('enable_quic_proxy = true');
+  }
   if (config.mtu != null && config.mtu! > 0) line('mtu = ${config.mtu}');
   if (config.devName.trim().isNotEmpty) {
     line('dev_name = ${_str(config.devName.trim())}');
@@ -180,6 +204,14 @@ TomlParseResult parseConfigToml(String source, {required NetworkConfig base}) {
   var p2pOnly = base.p2pOnly;
   var relayAllPeerRpc = base.relayAllPeerRpc;
   var enableExitNode = base.enableExitNode;
+  var exitNodes = base.exitNodes;
+  var manualRoutes = base.manualRoutes;
+  var socks5Proxy = base.socks5Proxy;
+  var mappedListeners = base.mappedListeners;
+  var stunServers = base.stunServers;
+  var encryptionAlgorithm = base.encryptionAlgorithm;
+  var enableKcpProxy = base.enableKcpProxy;
+  var enableQuicProxy = base.enableQuicProxy;
   var mtu = base.mtu;
   var devName = base.devName;
   String? instanceId;
@@ -378,6 +410,12 @@ TomlParseResult parseConfigToml(String source, {required NetworkConfig base}) {
             relayAllPeerRpc = value;
           case 'enable_exit_node' when value is bool:
             enableExitNode = value;
+          case 'encryption_algorithm' when value is String:
+            encryptionAlgorithm = value.trim();
+          case 'enable_kcp_proxy' when value is bool:
+            enableKcpProxy = value;
+          case 'enable_quic_proxy' when value is bool:
+            enableQuicProxy = value;
           case 'mtu' when value is int:
             mtu = value > 0 ? value : null;
           case 'dev_name' when value is String:
@@ -488,6 +526,36 @@ TomlParseResult parseConfigToml(String source, {required NetworkConfig base}) {
             } else {
               errors.add(TomlIssue(lineNo, 'listeners must be an array of strings.'));
             }
+          case 'exit_nodes':
+            if (value is List<String>) {
+              exitNodes = value;
+            } else {
+              errors.add(TomlIssue(lineNo, 'exit_nodes must be an array of IP strings.'));
+            }
+          case 'routes':
+            if (value is List<String>) {
+              manualRoutes = value;
+            } else {
+              errors.add(TomlIssue(lineNo, 'routes must be an array of CIDR strings.'));
+            }
+          case 'socks5_proxy':
+            if (value is String) {
+              socks5Proxy = value.trim();
+            } else {
+              errors.add(TomlIssue(lineNo, 'socks5_proxy must be a string URL.'));
+            }
+          case 'mapped_listeners':
+            if (value is List<String>) {
+              mappedListeners = value;
+            } else {
+              errors.add(TomlIssue(lineNo, 'mapped_listeners must be an array of strings.'));
+            }
+          case 'stun_servers':
+            if (value is List<String>) {
+              stunServers = value;
+            } else {
+              errors.add(TomlIssue(lineNo, 'stun_servers must be an array of strings.'));
+            }
           case 'mtu':
             if (value is int) {
               mtu = value > 0 ? value : null;
@@ -536,6 +604,14 @@ TomlParseResult parseConfigToml(String source, {required NetworkConfig base}) {
       p2pOnly: p2pOnly,
       relayAllPeerRpc: relayAllPeerRpc,
       enableExitNode: enableExitNode,
+      exitNodes: exitNodes,
+      manualRoutes: manualRoutes,
+      socks5Proxy: socks5Proxy,
+      mappedListeners: mappedListeners,
+      stunServers: stunServers,
+      encryptionAlgorithm: encryptionAlgorithm,
+      enableKcpProxy: enableKcpProxy,
+      enableQuicProxy: enableQuicProxy,
       proxyCidrs: sawProxy ? proxyCidrs : base.proxyCidrs,
       portForwards: sawPortForward ? portForwards : base.portForwards,
       aclRules: aclRules.isEmpty ? base.aclRules : aclRules,

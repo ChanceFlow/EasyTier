@@ -9,6 +9,7 @@ import '../platform/app_directories.dart';
 import '../ui/et_shell.dart';
 import '../vpn/vpn_controller.dart';
 import '../vpn/vpn_service.dart';
+import 'app_preferences.dart';
 import 'log_bus.dart';
 
 /// App-wide state. One notifier owns the selected instance, the live status and
@@ -27,19 +28,25 @@ class AppState extends ChangeNotifier {
   AppState({
     required this.client,
     this.pollInterval = const Duration(seconds: 1),
+    this.backgroundPollInterval = const Duration(seconds: 5),
     this.virtualIpPollInterval = const Duration(milliseconds: 250),
     this.staticVirtualIpTimeout = const Duration(seconds: 8),
     this.dhcpVirtualIpTimeout = const Duration(seconds: 25),
     VpnController? vpn,
-  }) : vpnController = vpn {
+    AppPreferencesStore? preferencesStore,
+  }) : vpnController = vpn,
+       _prefsStore = preferencesStore ?? MemoryAppPreferencesStore() {
     final controller = vpnController;
     if (controller != null) _wireVpn(controller);
   }
 
   final CoreClient client;
 
-  /// Status polling cadence; `null` disables polling (widget tests / goldens).
+  /// Status polling cadence in foreground; `null` disables polling (tests).
   final Duration? pollInterval;
+
+  /// Throttled polling cadence while the Flutter UI is in background.
+  final Duration backgroundPollInterval;
 
   /// Cadence while waiting for the core to report its virtual IP after start.
   final Duration virtualIpPollInterval;
@@ -52,6 +59,7 @@ class AppState extends ChangeNotifier {
 
   /// Android data plane, or `null` on platforms without a VpnService.
   final VpnController? vpnController;
+  final AppPreferencesStore _prefsStore;
 
   final List<NetworkEvent> events = [];
 
@@ -62,7 +70,19 @@ class AppState extends ChangeNotifier {
   ThemeMode themeMode = ThemeMode.system;
   Locale locale = const Locale('en');
   String configServerUrl = '';
+  String machineId = '';
   String logLevel = 'info';
+  bool autoStartOnBoot = false;
+  AutoTunnelRule autoTunnelRule = AutoTunnelRule.off;
+  bool bypassLan = true;
+  SplitTunnelMode splitTunnelMode = SplitTunnelMode.all;
+  List<String> splitTunnelPackages = const <String>[];
+
+  bool configServerConnected = false;
+  String? configServerError;
+  bool vpnAlwaysOn = false;
+  bool vpnLockdownEnabled = false;
+  NetworkTransportKind networkTransport = NetworkTransportKind.none;
 
   bool initialized = false;
   bool busy = false;
@@ -74,6 +94,8 @@ class AppState extends ChangeNotifier {
   bool _polling = false;
   bool _bootstrapping = false;
   bool _resuming = false;
+  bool _inForeground = true;
+  bool _autoTunnelPausedByUser = false;
   int _expectedSelfStops = 0;
   bool _reconcilingVpn = false;
   bool _disposed = false;
@@ -86,7 +108,8 @@ class AppState extends ChangeNotifier {
   StreamSubscription<NetworkEvent>? _eventSub;
   StreamSubscription<VpnTileAction>? _vpnTileSub;
   StreamSubscription<String?>? _vpnRestoreSub;
-  StreamSubscription<void>? _vpnNetworkSub;
+  StreamSubscription<String?>? _vpnNetworkSub;
+  StreamSubscription<void>? _configServerSub;
 
   NetworkInstance? get active {
     for (final instance in instances) {
@@ -108,10 +131,19 @@ class AppState extends ChangeNotifier {
     _bootstrapping = true;
     try {
       _log(LogLevel.info, 'app', 'Client starting');
+      await _loadPreferences();
       await client.init();
       if (_disposed) return;
       _log(LogLevel.info, 'app', 'Transport: ${client.runtimeType}');
       _eventSub = client.events.listen(_onEvent);
+      final cfgCapable = client is ConfigServerCapable
+          ? client as ConfigServerCapable
+          : null;
+      if (cfgCapable != null) {
+        _configServerSub = cfgCapable.configServerUpdates.listen((_) {
+          unawaited(_onConfigServerUpdated());
+        });
+      }
       _syncStorageWarning();
       instances = await client.listInstances();
       await refreshBatteryOptimization(notify: false);
@@ -119,6 +151,16 @@ class AppState extends ChangeNotifier {
       _reconcileActiveId();
       if (instances.isNotEmpty) {
         await refresh();
+      }
+      if (client is DiagnosticsCapable) {
+        unawaited(
+          (client as DiagnosticsCapable)
+              .setCoreLogLevel(logLevel)
+              .catchError((_) {}),
+        );
+      }
+      if (configServerUrl.isNotEmpty) {
+        unawaited(_applyConfigServer(configServerUrl));
       }
       if (_disposed) return;
       initialized = true;
@@ -140,10 +182,7 @@ class AppState extends ChangeNotifier {
         );
       }
       _notify();
-      final interval = pollInterval;
-      if (interval != null) {
-        _pollTimer ??= Timer.periodic(interval, (_) => refresh());
-      }
+      _restartPollTimer();
       final vpn = vpnController;
       if (vpn != null) {
         final pendingRestore = await vpn.consumePendingRestore();
@@ -154,6 +193,72 @@ class AppState extends ChangeNotifier {
       }
     } finally {
       _bootstrapping = false;
+    }
+  }
+
+  Future<void> _loadPreferences() async {
+    var prefs = await _prefsStore.load();
+    var mutated = false;
+    if (prefs.machineId.isEmpty) {
+      prefs = prefs.copyWith(machineId: AppPreferences.generateMachineId());
+      mutated = true;
+    }
+    themeMode = prefs.themeMode;
+    locale = Locale(prefs.localeCode);
+    I18n.locale = locale;
+    logLevel = prefs.logLevel;
+    configServerUrl = prefs.configServerUrl;
+    machineId = prefs.machineId;
+    autoStartOnBoot = prefs.autoStartOnBoot;
+    autoTunnelRule = prefs.autoTunnelRule;
+    bypassLan = prefs.bypassLan;
+    splitTunnelMode = prefs.splitTunnelMode;
+    splitTunnelPackages = prefs.splitTunnelPackages;
+    if (prefs.activeInstanceId != null && prefs.activeInstanceId!.isNotEmpty) {
+      activeId = prefs.activeInstanceId;
+    }
+    if (mutated) {
+      await _prefsStore.save(prefs);
+    }
+    unawaited(AppDirectories.setAutoStartOnBoot(autoStartOnBoot));
+  }
+
+  void _savePreferences() {
+    unawaited(
+      _prefsStore.save(
+        AppPreferences(
+          themeMode: themeMode,
+          localeCode: locale.languageCode == 'zh' ? 'zh' : 'en',
+          logLevel: logLevel,
+          configServerUrl: configServerUrl,
+          machineId: machineId,
+          activeInstanceId: activeId,
+          autoStartOnBoot: autoStartOnBoot,
+          autoTunnelRule: autoTunnelRule,
+          bypassLan: bypassLan,
+          splitTunnelMode: splitTunnelMode,
+          splitTunnelPackages: splitTunnelPackages,
+        ),
+      ),
+    );
+  }
+
+  void _restartPollTimer() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    final foregroundInterval = pollInterval;
+    if (foregroundInterval == null) return;
+    final effective = _inForeground ? foregroundInterval : backgroundPollInterval;
+    _pollTimer = Timer.periodic(effective, (_) => refresh());
+  }
+
+  /// Throttles status polling when the UI moves to background to save battery.
+  void setAppForeground(bool foreground) {
+    if (_disposed || _inForeground == foreground) return;
+    _inForeground = foreground;
+    _restartPollTimer();
+    if (foreground) {
+      unawaited(onAppResumed());
     }
   }
 
@@ -274,6 +379,8 @@ class AppState extends ChangeNotifier {
     if (controller == null || busy) return;
     try {
       final native = await controller.refresh();
+      vpnAlwaysOn = native.isAlwaysOn;
+      vpnLockdownEnabled = native.isLockdownEnabled;
       final runningInstances =
           instances.where((instance) => instance.enabled).toList();
 
@@ -293,6 +400,14 @@ class AppState extends ChangeNotifier {
           mtu: native.mtu > 0 ? native.mtu : (matched.config.mtu ?? 1300),
           session: matched.config.networkName,
           instanceId: matched.id,
+          bypassLan: bypassLan,
+          splitMode: splitTunnelMode.wireName,
+          disallowedApplications: splitTunnelMode == SplitTunnelMode.exclude
+              ? splitTunnelPackages
+              : const <String>[],
+          allowedApplications: splitTunnelMode == SplitTunnelMode.include
+              ? splitTunnelPackages
+              : const <String>[],
         );
         _log(
           LogLevel.info,
@@ -357,6 +472,10 @@ class AppState extends ChangeNotifier {
     _resuming = true;
     try {
       await refreshBatteryOptimization();
+      final transportRaw = await AppDirectories.getNetworkTransport();
+      if (transportRaw != null) {
+        networkTransport = NetworkTransportKind.fromWire(transportRaw);
+      }
       await reloadInstances();
       await _reconcileNativeVpn();
       if (activeId != null && !busy) {
@@ -383,12 +502,18 @@ class AppState extends ChangeNotifier {
       final collected = await client.collectStatus(id);
       if (_disposed || activeId != id) return;
       status = collected;
+      if (client is ConfigServerCapable) {
+        configServerConnected =
+            (client as ConfigServerCapable).isConfigServerConnected();
+      }
       _notify();
 
       final vpn = vpnController;
       if (vpn != null && !busy) {
         final native = await vpn.refresh();
         if (_disposed || activeId != id || busy) return;
+        vpnAlwaysOn = native.isAlwaysOn;
+        vpnLockdownEnabled = native.isLockdownEnabled;
         final config = activeConfig;
         final expectsTun =
             config != null && !config.noTun && client is TunFdCapable;
@@ -471,8 +596,9 @@ class AppState extends ChangeNotifier {
     return connect();
   }
 
-  Future<void> connect() async {
+  Future<void> connect({bool userInitiated = true}) async {
     if (busy) return;
+    if (userInitiated) _autoTunnelPausedByUser = false;
     var instance = active;
     if (instance == null) {
       // Self-heal: a network saved while the list was stale (or added by a
@@ -644,9 +770,10 @@ class AppState extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect({bool userInitiated = true}) async {
     final id = activeId;
     if (id == null || busy) return;
+    if (userInitiated) _autoTunnelPausedByUser = true;
     _connectGeneration++;
     _completeVirtualIpSignal();
     busy = true;
@@ -715,6 +842,7 @@ class AppState extends ChangeNotifier {
       }
     }
     activeId = id;
+    _savePreferences();
     lastError = null;
     connectError = null;
     status = InstanceStatus.stopped;
@@ -854,6 +982,7 @@ class AppState extends ChangeNotifier {
   void setThemeMode(ThemeMode mode) {
     themeMode = mode;
     _log(LogLevel.debug, 'ui', 'Theme → ${mode.name}');
+    _savePreferences();
     notifyListeners();
   }
 
@@ -864,6 +993,7 @@ class AppState extends ChangeNotifier {
   void setLocale(Locale value) {
     locale = value;
     I18n.locale = value;
+    _savePreferences();
     notifyListeners();
   }
 
@@ -871,14 +1001,158 @@ class AppState extends ChangeNotifier {
     setLocale(locale.languageCode == 'zh' ? const Locale('en') : const Locale('zh'));
   }
 
-  void setConfigServerUrl(String url) {
-    configServerUrl = url.trim();
+  Future<void> setConfigServerUrl(String url) async {
+    final normalized = url.trim();
+    configServerUrl = normalized;
+    configServerError = null;
+    _savePreferences();
     notifyListeners();
+    await _applyConfigServer(normalized);
+  }
+
+  Future<void> _applyConfigServer(String url) async {
+    final capable = client is ConfigServerCapable
+        ? client as ConfigServerCapable
+        : null;
+    if (capable == null) return;
+    try {
+      if (url.isEmpty) {
+        await capable.stopConfigServer();
+        configServerConnected = false;
+      } else {
+        await capable.startConfigServer(
+          url: url,
+          machineId: machineId.isEmpty
+              ? AppPreferences.generateMachineId()
+              : machineId,
+          hostname: activeConfig?.hostname,
+        );
+        configServerConnected = capable.isConfigServerConnected();
+      }
+      configServerError = null;
+    } catch (error) {
+      configServerConnected = false;
+      configServerError = _describeError(error);
+      _log(LogLevel.warn, 'config', 'Config server error: $configServerError');
+    }
+    _notify();
+  }
+
+  Future<void> _onConfigServerUpdated() async {
+    if (_disposed) return;
+    await reloadInstances();
+    await _reconcileNativeVpn();
+    final vpn = vpnController;
+    if (vpn != null && !busy && !vpn.isConnected) {
+      final remoteRunning = instances.where(
+        (instance) =>
+            instance.enabled &&
+            !instance.config.noTun &&
+            client is TunFdCapable,
+      );
+      if (remoteRunning.isNotEmpty) {
+        final target = remoteRunning.first;
+        activeId = target.id;
+        _savePreferences();
+        await refresh();
+        if (status.virtualIp != null && status.virtualIp!.isNotEmpty) {
+          final request = _buildRequestForState(target.config, status);
+          _pendingVpnInstanceId = target.id;
+          try {
+            final tunnel = await vpn.connect(request);
+            if (tunnel != null) {
+              _vpnInstanceId = target.id;
+              _activeVpnRequest = request;
+            }
+          } catch (_) {
+          } finally {
+            if (_pendingVpnInstanceId == target.id) _pendingVpnInstanceId = null;
+          }
+        }
+      }
+    }
+    _notify();
   }
 
   void setLogLevel(String level) {
     logLevel = level;
+    _savePreferences();
+    if (client is DiagnosticsCapable) {
+      unawaited(
+        (client as DiagnosticsCapable).setCoreLogLevel(level).catchError((_) {}),
+      );
+    }
     notifyListeners();
+  }
+
+  Future<void> setAutoStartOnBoot(bool enabled) async {
+    autoStartOnBoot = enabled;
+    _savePreferences();
+    await AppDirectories.setAutoStartOnBoot(enabled);
+    notifyListeners();
+  }
+
+  Future<void> setAutoTunnelRule(AutoTunnelRule rule) async {
+    autoTunnelRule = rule;
+    _autoTunnelPausedByUser = false;
+    _savePreferences();
+    notifyListeners();
+    final transportRaw = await AppDirectories.getNetworkTransport();
+    if (transportRaw != null) {
+      await _evaluateAutoTunnel(transportRaw);
+    }
+  }
+
+  Future<void> setBypassLan(bool enabled) async {
+    if (bypassLan == enabled) return;
+    bypassLan = enabled;
+    _savePreferences();
+    notifyListeners();
+    if (activeId != null && connected) {
+      await _reconcileVpnIfNeeded(activeId!);
+    }
+  }
+
+  Future<void> setSplitTunnel({
+    required SplitTunnelMode mode,
+    required List<String> packages,
+  }) async {
+    splitTunnelMode = mode;
+    splitTunnelPackages = List<String>.unmodifiable(packages);
+    _savePreferences();
+    notifyListeners();
+    if (activeId != null && connected) {
+      await _reconcileVpnIfNeeded(activeId!);
+    }
+  }
+
+  Future<bool> toggleExitNode(String peerIpv4) async {
+    final inst = active;
+    if (inst == null || peerIpv4.trim().isEmpty) return false;
+    final cleanIp = peerIpv4.split('/').first.trim();
+    final current = List<String>.from(inst.config.exitNodes);
+    if (current.contains(cleanIp)) {
+      current.remove(cleanIp);
+    } else {
+      current
+        ..clear()
+        ..add(cleanIp);
+    }
+    final wasUp = connected;
+    final updated = inst.config.copyWith(exitNodes: current);
+    final saved = await saveConfig(updated);
+    if (!saved) return false;
+    if (wasUp) {
+      await disconnect(userInitiated: false);
+      await connect(userInitiated: false);
+    }
+    return true;
+  }
+
+  Future<String> dumpRoute() async {
+    final id = activeId;
+    if (id == null || client is! DiagnosticsCapable) return '';
+    return (client as DiagnosticsCapable).dumpRoute(id);
   }
 
   void clearError() {
@@ -917,10 +1191,60 @@ class AppState extends ChangeNotifier {
     _vpnRestoreSub = controller.restoreRequests.listen((instanceId) {
       unawaited(_handleRestoreRequest(instanceId));
     });
-    _vpnNetworkSub = controller.networkChanges.listen((_) {
-      _log(LogLevel.info, 'tunnel', 'Underlying network changed; syncing status');
-      unawaited(refresh());
+    _vpnNetworkSub = controller.networkChanges.listen((transport) {
+      _log(
+        LogLevel.info,
+        'tunnel',
+        'Underlying network changed'
+            '${transport == null ? '' : ' ($transport)'}; syncing status',
+      );
+      unawaited(_handleNetworkChanged(transport));
     });
+  }
+
+  Future<void> _handleNetworkChanged(String? transportRaw) async {
+    if (transportRaw != null) {
+      networkTransport = NetworkTransportKind.fromWire(transportRaw);
+    }
+    await _evaluateAutoTunnel(transportRaw);
+    if (activeId != null) {
+      await refresh();
+    }
+  }
+
+  Future<void> _evaluateAutoTunnel(String? transportRaw) async {
+    if (_disposed || !initialized || busy || active == null) return;
+    final kind = transportRaw != null
+        ? NetworkTransportKind.fromWire(transportRaw)
+        : networkTransport;
+    networkTransport = kind;
+
+    switch (autoTunnelRule) {
+      case AutoTunnelRule.off:
+        return;
+      case AutoTunnelRule.cellularOnly:
+        if (kind == NetworkTransportKind.cellular) {
+          if (!connected && !_connecting && !_autoTunnelPausedByUser) {
+            _log(LogLevel.info, 'tunnel', 'Auto-tunnel: cellular active, connecting');
+            await connect(userInitiated: false);
+          }
+        } else if (kind == NetworkTransportKind.wifi ||
+            kind == NetworkTransportKind.ethernet) {
+          _autoTunnelPausedByUser = false;
+          if (connected && !_disconnecting) {
+            _log(LogLevel.info, 'tunnel', 'Auto-tunnel: on ${kind.wireName}, disconnecting');
+            await disconnect(userInitiated: false);
+          }
+        }
+      case AutoTunnelRule.alwaysOn:
+        if (kind != NetworkTransportKind.none &&
+            !connected &&
+            !_connecting &&
+            !_autoTunnelPausedByUser) {
+          _log(LogLevel.info, 'tunnel', 'Auto-tunnel: network available, connecting');
+          await connect(userInitiated: false);
+        }
+    }
   }
 
   Future<void> _handleRestoreRequest(String? requestedId) async {
@@ -978,7 +1302,7 @@ class AppState extends ChangeNotifier {
       );
     }
 
-    final request = buildVpnRequest(config, readyStatus);
+    final request = _buildRequestForState(config, readyStatus);
     _pendingVpnInstanceId = instanceId;
     try {
       final tunnel = await controller.connect(request);
@@ -1089,7 +1413,7 @@ class AppState extends ChangeNotifier {
       return;
     }
 
-    final desired = buildVpnRequest(config, status);
+    final desired = _buildRequestForState(config, status);
     final current = _activeVpnRequest;
     if (current != null && _vpnRequestEquals(current, desired)) {
       return;
@@ -1112,10 +1436,24 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  static VpnRequest buildVpnRequest(
+  VpnRequest _buildRequestForState(
     NetworkConfig config,
     InstanceStatus status,
-  ) {
+  ) => buildVpnRequest(
+    config,
+    status,
+    bypassLan: bypassLan,
+    splitMode: splitTunnelMode.wireName,
+    splitPackages: splitTunnelPackages,
+  );
+
+  static VpnRequest buildVpnRequest(
+    NetworkConfig config,
+    InstanceStatus status, {
+    bool bypassLan = true,
+    String splitMode = 'all',
+    List<String> splitPackages = const <String>[],
+  }) {
     final rawIp = status.virtualIp?.trim() ?? '';
     final slash = rawIp.indexOf('/');
     final ip = slash < 0 ? rawIp : rawIp.substring(0, slash).trim();
@@ -1137,6 +1475,13 @@ class AppState extends ChangeNotifier {
       final normalized = _normalizeIpv4Cidr(cidr);
       if (normalized != null) routes.add(normalized);
     }
+    for (final cidr in config.manualRoutes) {
+      final normalized = _normalizeIpv4Cidr(cidr);
+      if (normalized != null) routes.add(normalized);
+    }
+    if (config.exitNodes.isNotEmpty) {
+      routes.add('0.0.0.0/0');
+    }
     if (config.enableMagicDns) {
       routes.add('100.100.100.101/32');
     }
@@ -1152,6 +1497,14 @@ class AppState extends ChangeNotifier {
       mtu: config.mtu ?? 1300,
       session: config.networkName,
       instanceId: status.instanceId.isNotEmpty ? status.instanceId : null,
+      bypassLan: bypassLan,
+      splitMode: splitMode,
+      disallowedApplications: splitMode == 'exclude'
+          ? List<String>.unmodifiable(splitPackages)
+          : const <String>[],
+      allowedApplications: splitMode == 'include'
+          ? List<String>.unmodifiable(splitPackages)
+          : const <String>[],
     );
   }
 
@@ -1160,8 +1513,12 @@ class AppState extends ChangeNotifier {
         a.ipv6Cidr != b.ipv6Cidr ||
         a.mtu != b.mtu ||
         a.session != b.session ||
+        a.bypassLan != b.bypassLan ||
+        a.splitMode != b.splitMode ||
         a.routes.length != b.routes.length ||
-        a.dns.length != b.dns.length) {
+        a.dns.length != b.dns.length ||
+        a.disallowedApplications.length != b.disallowedApplications.length ||
+        a.allowedApplications.length != b.allowedApplications.length) {
       return false;
     }
     for (var i = 0; i < a.routes.length; i++) {
@@ -1169,6 +1526,12 @@ class AppState extends ChangeNotifier {
     }
     for (var i = 0; i < a.dns.length; i++) {
       if (a.dns[i] != b.dns[i]) return false;
+    }
+    for (var i = 0; i < a.disallowedApplications.length; i++) {
+      if (a.disallowedApplications[i] != b.disallowedApplications[i]) return false;
+    }
+    for (var i = 0; i < a.allowedApplications.length; i++) {
+      if (a.allowedApplications[i] != b.allowedApplications[i]) return false;
     }
     return true;
   }
@@ -1290,6 +1653,7 @@ class AppState extends ChangeNotifier {
     _completeVirtualIpSignal();
     _pollTimer?.cancel();
     _eventSub?.cancel();
+    _configServerSub?.cancel();
     _vpnTileSub?.cancel();
     _vpnRestoreSub?.cancel();
     _vpnNetworkSub?.cancel();

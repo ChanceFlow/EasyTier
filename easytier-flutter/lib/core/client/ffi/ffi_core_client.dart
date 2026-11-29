@@ -32,7 +32,13 @@ class CoreClientException implements Exception {
 /// The instance id exposed to the UI is the instance UUID embedded in the
 /// generated TOML (`instance_id`), so it survives restarts and matches
 /// `list_instance` ids exactly.
-class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient {
+class FfiCoreClient
+    implements
+        CoreClient,
+        TunFdCapable,
+        StorageAwareCoreClient,
+        ConfigServerCapable,
+        DiagnosticsCapable {
   FfiCoreClient({
     EasytierFfi? native,
     String? configDirectory,
@@ -50,8 +56,12 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
   String? _libraryPath;
 
   NativeCallable<InstanceEventNative>? _eventCallable;
+  NativeCallable<ConfigServerEventNative>? _configServerCallable;
+  bool _configServerStarted = false;
   final StreamController<NetworkEvent> _events =
       StreamController<NetworkEvent>.broadcast();
+  final StreamController<void> _configServerUpdates =
+      StreamController<void>.broadcast();
 
   /// Persisted configs keyed by instance UUID.
   final Map<String, NetworkConfig> _configs = <String, NetworkConfig>{};
@@ -337,9 +347,140 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
   Stream<NetworkEvent> get events => _events.stream;
 
   @override
+  Stream<void> get configServerUpdates => _configServerUpdates.stream;
+
+  @override
+  Future<void> startConfigServer({
+    required String url,
+    required String machineId,
+    String? hostname,
+    bool secureMode = false,
+  }) async {
+    _ensureInitialized();
+    await stopConfigServer();
+
+    final trimmedUrl = url.trim();
+    if (trimmedUrl.isEmpty) return;
+
+    final callable = NativeCallable<ConfigServerEventNative>.listener(
+      _onConfigServerPing,
+    );
+    final urlPtr = _bindings.allocateCString(trimmedUrl);
+    final hostPtr = (hostname == null || hostname.trim().isEmpty)
+        ? nullptr
+        : _bindings.allocateCString(hostname.trim());
+    final machinePtr = _bindings.allocateCString(machineId.trim());
+    try {
+      final rc = _bindings.startConfigServerClient(
+        urlPtr,
+        hostPtr,
+        machinePtr,
+        secureMode,
+        callable.nativeFunction,
+        nullptr,
+      );
+      if (rc != 0) {
+        callable.close();
+        throw CoreClientException(
+          'start_config_server_client failed: '
+          '${_bindings.takeLastError() ?? 'unknown error'}',
+        );
+      }
+      _configServerCallable = callable;
+      _configServerStarted = true;
+      _emit(
+        kind: EventKind.info,
+        title: 'Config server enabled',
+        detail: trimmedUrl,
+      );
+    } finally {
+      _bindings.freeCString(urlPtr);
+      if (hostPtr != nullptr) _bindings.freeCString(hostPtr);
+      _bindings.freeCString(machinePtr);
+    }
+  }
+
+  @override
+  Future<void> stopConfigServer() async {
+    if (!_initialized) return;
+    if (!_configServerStarted && _configServerCallable == null) return;
+    _configServerStarted = false;
+    try {
+      _bindings.stopConfigServerClient();
+    } on Object {
+      // Ignore if already stopped or unloading.
+    }
+    final callable = _configServerCallable;
+    _configServerCallable = null;
+    if (callable != null) {
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 250), callable.close),
+      );
+    }
+  }
+
+  @override
+  bool isConfigServerConnected() {
+    if (!_initialized || _disposed) return false;
+    try {
+      return _bindings.isConfigServerClientConnected() != 0;
+    } on Object {
+      return false;
+    }
+  }
+
+  void _onConfigServerPing(Pointer<Void> jsonPtr, Pointer<Void> userData) {
+    // Contract in config_server.rs: the C string is borrowed ONLY during the
+    // synchronous native callback, whereas NativeCallable.listener runs
+    // asynchronously on the Dart isolate. Never dereference `jsonPtr`; only
+    // notify Dart so it pulls authoritative snapshots via listInstances().
+    if (_disposed || _configServerUpdates.isClosed) return;
+    _configServerUpdates.add(null);
+  }
+
+  @override
+  Future<String> dumpRoute(String instanceId) async {
+    _ensureInitialized();
+    final name =
+        _configs[instanceId]?.instanceName ?? _runningNameById[instanceId];
+    if (name == null || name.isEmpty) {
+      throw CoreClientException('Unknown instance "$instanceId".');
+    }
+    final response = await callJsonRpc(
+      service: 'api.instance.PeerManageRpcService',
+      method: 'dump_route',
+      payload: <String, Object?>{
+        'instance': <String, Object?>{
+          'instance_selector': <String, Object?>{'name': name},
+        },
+      },
+    );
+    return _asString(response['result']) ?? '';
+  }
+
+  @override
+  Future<void> setCoreLogLevel(String level) async {
+    _ensureInitialized();
+    final protoLevel = switch (level.trim().toLowerCase()) {
+      'off' || 'disabled' => 0,
+      'error' => 1,
+      'warn' || 'warning' => 2,
+      'debug' => 4,
+      'trace' => 5,
+      _ => 3, // info
+    };
+    await callJsonRpc(
+      service: 'api.logger.LoggerRpcService',
+      method: 'set_logger_config',
+      payload: <String, Object?>{'level': protoLevel},
+    );
+  }
+
+  @override
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    await stopConfigServer();
     final callable = _eventCallable;
     _eventCallable = null;
     if (callable != null) {
@@ -356,6 +497,7 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
         Future<void>.delayed(const Duration(milliseconds: 250), callable.close),
       );
     }
+    await _configServerUpdates.close();
     await _events.close();
   }
 
@@ -586,6 +728,22 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
         _asList(info['peer_route_pairs'])?.length ??
         0;
 
+    final stunInfo = myNode is Map ? myNode['stun_info'] : null;
+    final udpNatType = _natTypeOf(
+      stunInfo is Map ? stunInfo['udp_nat_type'] : null,
+    );
+    final tcpNatType = _natTypeOf(
+      stunInfo is Map ? stunInfo['tcp_nat_type'] : null,
+    );
+    final ips = myNode is Map ? myNode['ips'] : null;
+    final stunPublicIps = stunInfo is Map ? _asList(stunInfo['public_ip']) : null;
+    final publicIpv4 = _ipv4Of(ips is Map ? ips['public_ipv4'] : null) ??
+        (stunPublicIps != null && stunPublicIps.isNotEmpty
+            ? _asString(stunPublicIps.first)
+            : null);
+    final listeners = _extractListeners(myNode is Map ? myNode['listeners'] : null);
+    final coreEvents = _extractCoreEvents(info['events']);
+
     return InstanceStatus(
       instanceId: id,
       phase: phase,
@@ -599,6 +757,12 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
       uptime: connectedAt == null ? Duration.zero : now.difference(connectedAt),
       peers: peers,
       remoteProxyCidrs: remoteProxyCidrs,
+      myPeerId: myPeerId == null ? '' : '$myPeerId',
+      udpNatType: udpNatType,
+      tcpNatType: tcpNatType,
+      publicIpv4: publicIpv4,
+      listeners: listeners,
+      coreEvents: coreEvents,
       error: error != null && error.isNotEmpty ? error : null,
       history: List<TrafficSample>.unmodifiable(
         _history[id] ?? const <TrafficSample>[],
@@ -671,9 +835,28 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
           .toList();
 
       int? latencyUs;
+      var rxBytes = 0;
+      var txBytes = 0;
+      var lossSum = 0.0;
+      var lossCount = 0;
+      final protocols = <String>{};
       for (final conn in openConns) {
+        final tunnel = conn['tunnel'];
+        if (tunnel is Map) {
+          final proto = _asString(tunnel['tunnel_type']);
+          if (proto != null && proto.isNotEmpty) {
+            protocols.add(proto.toLowerCase());
+          }
+        }
+        final loss = conn['loss_rate'];
+        if (loss is num) {
+          lossSum += loss.toDouble();
+          lossCount++;
+        }
         final stats = conn['stats'];
         if (stats is! Map) continue;
+        rxBytes += _asInt(stats['rx_bytes']) ?? 0;
+        txBytes += _asInt(stats['tx_bytes']) ?? 0;
         final value = _asInt(stats['latency_us']);
         if (value == null) continue;
         latencyUs = latencyUs == null ? value : math.min(latencyUs, value);
@@ -692,6 +875,15 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
       final latencyMs = latencyUs != null
           ? (latencyUs / 1000).round()
           : (routeLatencyMs != null && routeLatencyMs > 0 ? routeLatencyMs : null);
+      final routeStun = route['stun_info'];
+      final natType = _natTypeOf(
+        routeStun is Map ? routeStun['udp_nat_type'] : null,
+      );
+      final peerVersion = _asString(route['version']) ?? '';
+      final routeProxyCidrs = _asList(route['proxy_cidrs']) ?? const <Object?>[];
+      final canBeExitNode = routeProxyCidrs.any(
+        (item) => item is String && item.trim() == '0.0.0.0/0',
+      );
 
       peers.add(
         Peer(
@@ -704,6 +896,13 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
           latencyMs: latencyMs,
           online: online,
           relayVia: (!direct && nextHop != null) ? hostnames[nextHop] : null,
+          protocols: List<String>.unmodifiable(protocols.toList()..sort()),
+          rxBytes: rxBytes,
+          txBytes: txBytes,
+          lossRate: lossCount == 0 ? 0.0 : lossSum / lossCount,
+          natType: natType,
+          version: peerVersion,
+          canBeExitNode: canBeExitNode,
         ),
       );
     }
@@ -1292,6 +1491,14 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
         'p2pOnly': config.p2pOnly,
         'relayAllPeerRpc': config.relayAllPeerRpc,
         'enableExitNode': config.enableExitNode,
+        'exitNodes': config.exitNodes,
+        'manualRoutes': config.manualRoutes,
+        'socks5Proxy': config.socks5Proxy,
+        'mappedListeners': config.mappedListeners,
+        'stunServers': config.stunServers,
+        'encryptionAlgorithm': config.encryptionAlgorithm,
+        'enableKcpProxy': config.enableKcpProxy,
+        'enableQuicProxy': config.enableQuicProxy,
         'proxyCidrs': config.proxyCidrs,
         'portForwards': <Object?>[
           for (final forward in config.portForwards)
@@ -1343,6 +1550,14 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
       p2pOnly: json['p2pOnly'] == true,
       relayAllPeerRpc: json['relayAllPeerRpc'] == true,
       enableExitNode: json['enableExitNode'] == true,
+      exitNodes: _asStrings(json['exitNodes']),
+      manualRoutes: _asStrings(json['manualRoutes']),
+      socks5Proxy: _asString(json['socks5Proxy']) ?? '',
+      mappedListeners: _asStrings(json['mappedListeners']),
+      stunServers: _asStrings(json['stunServers']),
+      encryptionAlgorithm: _asString(json['encryptionAlgorithm']) ?? '',
+      enableKcpProxy: json['enableKcpProxy'] == true,
+      enableQuicProxy: json['enableQuicProxy'] == true,
       proxyCidrs: _asStrings(json['proxyCidrs']),
       portForwards: <PortForward>[
         for (final raw in forwards)
@@ -1416,6 +1631,61 @@ class FfiCoreClient implements CoreClient, TunFdCapable, StorageAwareCoreClient 
   static final RegExp _ipv4Pattern = RegExp(
     r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$',
   );
+
+  static String? _natTypeOf(Object? raw) {
+    if (raw == null) return null;
+    if (raw is int) {
+      return switch (raw) {
+        0 => 'Unknown',
+        1 => 'Open Internet',
+        2 => 'No PAT',
+        3 => 'Full Cone',
+        4 => 'Restricted Cone',
+        5 => 'Port Restricted',
+        6 => 'Symmetric',
+        7 => 'Symmetric UDP Firewall',
+        8 => 'Symmetric Easy Inc',
+        9 => 'Symmetric Easy Dec',
+        _ => 'Unknown ($raw)',
+      };
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      return raw.trim();
+    }
+    return null;
+  }
+
+  static List<String> _extractListeners(Object? raw) {
+    final list = _asList(raw);
+    if (list == null) return const <String>[];
+    final out = <String>[];
+    for (final item in list) {
+      if (item is String && item.trim().isNotEmpty) {
+        out.add(item.trim());
+      } else if (item is Map) {
+        final url = _asString(item['url']);
+        if (url != null && url.isNotEmpty) out.add(url);
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  static List<String> _extractCoreEvents(Object? raw) {
+    final list = _asList(raw);
+    if (list == null) return const <String>[];
+    final out = <String>[];
+    for (final item in list) {
+      if (item is String && item.trim().isNotEmpty) {
+        out.add(item.trim());
+      } else if (item is Map) {
+        out.add(jsonEncode(item));
+      }
+    }
+    if (out.length > 40) {
+      return List<String>.unmodifiable(out.sublist(out.length - 40));
+    }
+    return List<String>.unmodifiable(out);
+  }
 
   // ===== Worker isolate plumbing =====
 

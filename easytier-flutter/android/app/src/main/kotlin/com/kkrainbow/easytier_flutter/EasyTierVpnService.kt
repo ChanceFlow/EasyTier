@@ -3,20 +3,19 @@ package com.kkrainbow.easytier_flutter
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.net.InetAddress
 
 /**
  * One established Android TUN, described by the request that created it.
- *
- * Android has no way to read this back from the interface, so the service is
- * the source of truth for "what is currently established" and [VpnHostBridge]
- * serves it to Dart through the `status` method (and the `start` result).
  */
 data class VpnTunnelSpec(
     val ipv4Cidr: String,
@@ -26,7 +25,10 @@ data class VpnTunnelSpec(
     val ipv6Cidr: String?,
     val session: String,
     val instanceId: String? = null,
+    val bypassLan: Boolean = true,
+    val splitMode: String = "all",
     val disallowedApplications: List<String> = emptyList(),
+    val allowedApplications: List<String> = emptyList(),
 ) {
     companion object {
         fun fromIntent(intent: Intent?): VpnTunnelSpec? {
@@ -49,8 +51,14 @@ data class VpnTunnelSpec(
                     ?.takeIf { it.isNotBlank() } ?: EasyTierVpnService.DEFAULT_SESSION,
                 instanceId = intent.getStringExtra(EasyTierVpnService.EXTRA_INSTANCE_ID)
                     ?.trim()?.takeIf { it.isNotEmpty() },
+                bypassLan = intent.getBooleanExtra(EasyTierVpnService.EXTRA_BYPASS_LAN, true),
+                splitMode = intent.getStringExtra(EasyTierVpnService.EXTRA_SPLIT_MODE)
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: "all",
                 disallowedApplications =
                     intent.getStringArrayListExtra(EasyTierVpnService.EXTRA_DISALLOWED_APPLICATIONS)
+                        ?.filterNotNull().orEmpty(),
+                allowedApplications =
+                    intent.getStringArrayListExtra(EasyTierVpnService.EXTRA_ALLOWED_APPLICATIONS)
                         ?.filterNotNull().orEmpty(),
             )
         }
@@ -60,17 +68,6 @@ data class VpnTunnelSpec(
 /**
  * EasyTier's Android data plane: a real [VpnService] that owns the process-wide
  * TUN slot.
- *
- * Lifecycle design (aligned with WireGuard / Tailscale / sing-box / CMFA):
- *  - Lives independently of [MainActivity]: swiping the task from Recents
- *    (`onTaskRemoved`) does NOT stop the tunnel;
- *  - Persists the desired tunnel spec in [VpnStateStore] when active and clears
- *    it on explicit stop / `onRevoke` / fatal error, so an OS `START_STICKY`
- *    restart or Always-on VPN (`android.net.VpnService`) can ask the
- *    Application-owned FlutterEngine to restore the core without creating a
- *    ghost VPN icon;
- *  - Observes default underlying network transitions via [ConnectivityManager]
- *    and notifies Dart so peers/routes reconcile promptly across Wi-Fi ↔ cellular.
  */
 class EasyTierVpnService : VpnService() {
 
@@ -78,6 +75,7 @@ class EasyTierVpnService : VpnService() {
         private const val TAG = "EasyTierVpnService"
 
         const val ACTION_START = "com.kkrainbow.easytier_flutter.action.VPN_START"
+        const val ACTION_BOOT_RESTORE = "com.kkrainbow.easytier_flutter.action.VPN_BOOT_RESTORE"
         const val ACTION_DISCONNECT = VpnNotification.ACTION_DISCONNECT
 
         const val EXTRA_IPV4_CIDR = "com.kkrainbow.easytier_flutter.extra.IPV4_CIDR"
@@ -87,14 +85,26 @@ class EasyTierVpnService : VpnService() {
         const val EXTRA_MTU = "com.kkrainbow.easytier_flutter.extra.MTU"
         const val EXTRA_SESSION = "com.kkrainbow.easytier_flutter.extra.SESSION"
         const val EXTRA_INSTANCE_ID = "com.kkrainbow.easytier_flutter.extra.INSTANCE_ID"
+        const val EXTRA_BYPASS_LAN = "com.kkrainbow.easytier_flutter.extra.BYPASS_LAN"
+        const val EXTRA_SPLIT_MODE = "com.kkrainbow.easytier_flutter.extra.SPLIT_MODE"
         const val EXTRA_DISALLOWED_APPLICATIONS =
             "com.kkrainbow.easytier_flutter.extra.DISALLOWED_APPLICATIONS"
+        const val EXTRA_ALLOWED_APPLICATIONS =
+            "com.kkrainbow.easytier_flutter.extra.ALLOWED_APPLICATIONS"
 
         const val DEFAULT_SESSION = "EasyTier"
         const val DEFAULT_MTU = 1300
 
         private const val RESTORE_TIMEOUT_MS = 30_000L
         private const val NETWORK_EVENT_DEBOUNCE_MS = 500L
+
+        private val LAN_BYPASS_CIDRS = listOf(
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+        )
 
         const val REASON_USER = "user"
         const val REASON_REVOKED = "revoked"
@@ -111,16 +121,55 @@ class EasyTierVpnService : VpnService() {
         @Volatile
         var lastStartError: String? = null
 
-        /** True when a TUN interface is currently established and open. */
         fun isRunning(): Boolean {
             val service = self ?: return false
             return service.established && activeTunnel != null && !service.tearingDown
         }
 
-        /** True while the foreground service itself is active (including restoring). */
         fun isForegroundAlive(): Boolean {
             val service = self ?: return false
             return !service.tearingDown
+        }
+
+        fun isAlwaysOnActive(): Boolean {
+            val service = self ?: return false
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    service.isAlwaysOn
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
+        fun isLockdownActive(): Boolean {
+            val service = self ?: return false
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    service.isLockdownEnabled
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
+        fun transportOf(cm: ConnectivityManager?, network: Network?): String {
+            if (cm == null || network == null) return "none"
+            val caps = try {
+                cm.getNetworkCapabilities(network)
+            } catch (_: Throwable) {
+                null
+            } ?: return "other"
+            return when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
         }
     }
 
@@ -132,6 +181,7 @@ class EasyTierVpnService : VpnService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastDefaultNetworkHandle: Long? = null
+    private var lastTransport: String = "none"
 
     private val restoreTimeout = Runnable {
         if (restoring && !established) {
@@ -144,8 +194,13 @@ class EasyTierVpnService : VpnService() {
 
     private val emitNetworkChanged = Runnable {
         if (established && !tearingDown) {
-            Log.i(TAG, "underlying network changed; notifying Dart")
-            VpnEventBus.emit(mapOf("type" to "networkChanged"))
+            Log.i(TAG, "underlying network changed (transport=$lastTransport); notifying Dart")
+            VpnEventBus.emit(
+                mapOf(
+                    "type" to "networkChanged",
+                    "transport" to lastTransport,
+                ),
+            )
         }
     }
 
@@ -157,16 +212,18 @@ class EasyTierVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         tearingDown = false
 
-        // Notification "Disconnect": drop the tunnel without opening the app.
         if (intent?.action == ACTION_DISCONNECT) {
             VpnStateStore.clearDesired(this)
             stopTunnel(REASON_USER)
             return START_NOT_STICKY
         }
 
-        // System restart (START_STICKY with null intent) or Always-on VPN.
+        if (intent?.action == ACTION_BOOT_RESTORE) {
+            return handleSystemRestartOrAlwaysOn(allowAutoBoot = true)
+        }
+
         if (intent == null || intent.action == SERVICE_INTERFACE) {
-            return handleSystemRestartOrAlwaysOn()
+            return handleSystemRestartOrAlwaysOn(allowAutoBoot = false)
         }
 
         val spec = VpnTunnelSpec.fromIntent(intent)
@@ -186,8 +243,6 @@ class EasyTierVpnService : VpnService() {
         restoring = false
         mainHandler.removeCallbacks(restoreTimeout)
 
-        // Single TUN only: replace any previous interface in-place without
-        // tearing down the foreground service first.
         if (established || tunFd >= 0) {
             releaseTunnel(REASON_SUPERSEDED)
         }
@@ -221,7 +276,11 @@ class EasyTierVpnService : VpnService() {
         VpnStateStore.saveDesired(this, spec)
         registerNetworkMonitor()
 
-        Log.i(TAG, "tunnel established, fd=$tunFd ipv4=${spec.ipv4Cidr} routes=${spec.routes}")
+        Log.i(
+            TAG,
+            "tunnel established, fd=$tunFd ipv4=${spec.ipv4Cidr} " +
+                "routes=${spec.routes} split=${spec.splitMode} bypassLan=${spec.bypassLan}",
+        )
         VpnNotification.notify(this, VpnNotification.State(connected = false))
         VpnEventBus.emit(startedPayload(spec, tunFd))
         EasyTierVpnTileService.requestStateUpdate(this)
@@ -229,9 +288,7 @@ class EasyTierVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun handleSystemRestartOrAlwaysOn(): Int {
-        // Android 8+ requires startForeground() shortly after an FGS restart /
-        // Always-on invocation even if we immediately decide to stop.
+    private fun handleSystemRestartOrAlwaysOn(allowAutoBoot: Boolean): Int {
         try {
             startInForeground(VpnNotification.State(connected = false, reconnecting = true))
         } catch (t: Throwable) {
@@ -240,7 +297,11 @@ class EasyTierVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        val saved = VpnStateStore.loadDesiredSpec(this)
+        val saved = if (allowAutoBoot) {
+            VpnStateStore.loadAutoBootSpec(this)
+        } else {
+            VpnStateStore.loadDesiredSpec(this)
+        }
         if (saved == null || prepare(this) != null) {
             Log.i(TAG, "no desired tunnel to restore (saved=${saved != null}); stopping")
             VpnStateStore.clearDesired(this)
@@ -271,7 +332,6 @@ class EasyTierVpnService : VpnService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // Mature VPNs keep running when the user swipes the UI card away.
         Log.i(TAG, "task removed from recents; keeping VPN foreground service alive")
     }
 
@@ -339,13 +399,29 @@ class EasyTierVpnService : VpnService() {
     private fun registerNetworkMonitor() {
         if (networkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        lastDefaultNetworkHandle = cm.activeNetwork?.networkHandle
+        val initial = cm.activeNetwork
+        lastDefaultNetworkHandle = initial?.networkHandle
+        lastTransport = transportOf(cm, initial)
+        updateUnderlyingNetwork(initial)
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val handle = network.networkHandle
                 val previous = lastDefaultNetworkHandle
                 lastDefaultNetworkHandle = handle
+                lastTransport = transportOf(cm, network)
+                updateUnderlyingNetwork(network)
                 if (previous != null && previous != handle) {
+                    mainHandler.removeCallbacks(emitNetworkChanged)
+                    mainHandler.postDelayed(emitNetworkChanged, NETWORK_EVENT_DEBOUNCE_MS)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val nextTransport = transportOf(cm, network)
+                if (nextTransport != lastTransport) {
+                    lastTransport = nextTransport
+                    updateUnderlyingNetwork(network)
                     mainHandler.removeCallbacks(emitNetworkChanged)
                     mainHandler.postDelayed(emitNetworkChanged, NETWORK_EVENT_DEBOUNCE_MS)
                 }
@@ -353,6 +429,10 @@ class EasyTierVpnService : VpnService() {
 
             override fun onLost(network: Network) {
                 if (lastDefaultNetworkHandle == network.networkHandle) {
+                    val current = cm.activeNetwork
+                    lastDefaultNetworkHandle = current?.networkHandle
+                    lastTransport = transportOf(cm, current)
+                    updateUnderlyingNetwork(current)
                     mainHandler.removeCallbacks(emitNetworkChanged)
                     mainHandler.postDelayed(emitNetworkChanged, NETWORK_EVENT_DEBOUNCE_MS)
                 }
@@ -366,10 +446,20 @@ class EasyTierVpnService : VpnService() {
         }
     }
 
+    private fun updateUnderlyingNetwork(network: Network?) {
+        if (!established) return
+        try {
+            setUnderlyingNetworks(network?.let { arrayOf(it) })
+        } catch (t: Throwable) {
+            Log.w(TAG, "setUnderlyingNetworks failed", t)
+        }
+    }
+
     private fun unregisterNetworkMonitor() {
         val callback = networkCallback ?: return
         networkCallback = null
         lastDefaultNetworkHandle = null
+        lastTransport = "none"
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
         } catch (_: Throwable) {
@@ -406,21 +496,59 @@ class EasyTierVpnService : VpnService() {
                 Log.w(TAG, "skipping invalid route $route", t)
             }
         }
+
+        // When routing all traffic through an exit node (0.0.0.0/0), optionally
+        // exclude RFC1918/link-local LAN subnets on Android 13+ so printers,
+        // routers, and NAS stay reachable. Specific longer mesh/proxy routes
+        // added above still win via longest-prefix match unless identical.
+        if (spec.bypassLan &&
+            spec.routes.any { it.trim() == "0.0.0.0/0" } &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) {
+            val nonDefaultRoutes = spec.routes.filter { it.trim() != "0.0.0.0/0" }
+            for (lan in LAN_BYPASS_CIDRS) {
+                if (nonDefaultRoutes.any { it.trim() == lan }) continue
+                try {
+                    builder.excludeRoute(
+                        IpPrefix(InetAddress.getByName(lan.ipPart()), lan.prefixPart()),
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "could not exclude LAN CIDR $lan", t)
+                }
+            }
+        }
+
         for (server in spec.dns) {
             builder.addDnsServer(server)
         }
 
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (t: Throwable) {
-            Log.w(TAG, "could not exclude $packageName from the tunnel", t)
-        }
-        for (app in spec.disallowedApplications) {
-            if (app == packageName) continue
-            try {
-                builder.addDisallowedApplication(app)
-            } catch (t: Throwable) {
-                Log.w(TAG, "could not exclude $app from the tunnel", t)
+        if (spec.splitMode == "include" && spec.allowedApplications.isNotEmpty()) {
+            // Allowlist mode: only selected apps enter the tunnel; leaving
+            // `packageName` out keeps the EasyTier core sockets outside the TUN.
+            var addedAny = false
+            for (app in spec.allowedApplications) {
+                if (app == packageName) continue
+                try {
+                    builder.addAllowedApplication(app)
+                    addedAny = true
+                } catch (t: Throwable) {
+                    Log.w(TAG, "could not include $app in tunnel", t)
+                }
+            }
+            if (!addedAny) {
+                excludeSelf(builder)
+            }
+        } else {
+            excludeSelf(builder)
+            if (spec.splitMode == "exclude") {
+                for (app in spec.disallowedApplications) {
+                    if (app == packageName) continue
+                    try {
+                        builder.addDisallowedApplication(app)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "could not exclude $app from tunnel", t)
+                    }
+                }
             }
         }
 
@@ -430,6 +558,14 @@ class EasyTierVpnService : VpnService() {
 
         return builder.establish()
             ?: throw IllegalStateException("VpnService.establish() returned null")
+    }
+
+    private fun excludeSelf(builder: Builder) {
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not exclude $packageName from the tunnel", t)
+        }
     }
 
     private fun String.ipPart(): String {

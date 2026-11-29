@@ -220,6 +220,7 @@ class HomePage extends StatelessWidget {
       virtualIp: virtualIp,
       up: up,
       onConfigure: () => state.setDestination(EtDestination.config),
+      onInspect: () => _showDiagnosticsSheet(context, state),
       onCopyIp: virtualIp == null
           ? null
           : () async {
@@ -237,6 +238,18 @@ class HomePage extends StatelessWidget {
       up: up,
       onOpenDevices: () => state.setDestination(EtDestination.devices),
     );
+
+    final Widget? lockdownBanner =
+        (state.vpnLockdownEnabled && !up)
+            ? EtBanner(
+                key: const Key('home-lockdown-banner'),
+                tone: EtTone.warn,
+                title: I18n.t('VPN lockdown active'),
+                message: I18n.t(
+                  'Android is blocking traffic without an active VPN. Connect EasyTier or disable "Block connections without VPN" in system VPN settings.',
+                ),
+              )
+            : null;
 
     final showBatteryTip =
         up &&
@@ -282,6 +295,7 @@ class HomePage extends StatelessWidget {
       child: EtScrollBody(
         children: [
           ?banner,
+          ?lockdownBanner,
           ?batteryBanner,
           LayoutBuilder(
             builder: (context, constraints) {
@@ -577,11 +591,13 @@ class _NoNetworkHome extends StatelessWidget {
           ],
           EtEmptyState(
             icon: Symbols.gpp_bad,
-            title: 'No networks yet',
+            title: I18n.t('No networks yet'),
             message: problem == null
-                ? 'Add a network to start routing peers.'
-                : 'Add a network anyway — it will work for this session, '
+                ? I18n.t('Add a network to start routing peers.')
+                : I18n.t(
+                    'Add a network anyway — it will work for this session, '
                     'and the reason above explains what to fix.',
+                  ),
             action: EtPrimaryButton(
               label: I18n.t('Add network'),
               icon: Symbols.add,
@@ -590,6 +606,246 @@ class _NoNetworkHome extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+void _showDiagnosticsSheet(BuildContext context, AppState state) {
+  showEtSheet<void>(
+    context: context,
+    builder: (sheetCtx) => _NodeDiagnosticsSheet(state: state),
+  );
+}
+
+class _NodeDiagnosticsSheet extends StatefulWidget {
+  const _NodeDiagnosticsSheet({required this.state});
+
+  final AppState state;
+
+  @override
+  State<_NodeDiagnosticsSheet> createState() => _NodeDiagnosticsSheetState();
+}
+
+class _NodeDiagnosticsSheetState extends State<_NodeDiagnosticsSheet> {
+  String? _routeDump;
+  bool _loadingRoute = false;
+
+  Future<void> _loadRouteDump() async {
+    setState(() => _loadingRoute = true);
+    try {
+      final result = await widget.state.dumpRoute();
+      if (!mounted) return;
+      setState(() {
+        _routeDump = result.isEmpty ? '(empty)' : result;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _routeDump = '$error');
+    } finally {
+      if (mounted) setState(() => _loadingRoute = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    final status = state.status;
+    final cfg = state.activeConfig;
+    final p = context.et;
+    final theme = Theme.of(context);
+
+    Widget row(IconData icon, String title, String value, {bool mono = true}) =>
+        ListTile(
+          dense: true,
+          leading: Icon(icon, size: 20),
+          title: Text(title),
+          trailing: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 196),
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.right,
+              style: mono
+                  ? EtText.mono(size: EtType.bodySm, color: p.text2)
+                  : EtText.ui(size: EtType.bodySm, color: p.text2),
+            ),
+          ),
+        );
+
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.only(bottom: EtSpace.x6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: EtSpace.x6),
+              leading: const EtIconBadge(
+                icon: Symbols.monitoring,
+                tone: EtTone.info,
+                size: 40,
+              ),
+              title: Text(
+                I18n.t('Node diagnostics'),
+                style: theme.textTheme.titleLarge,
+              ),
+              subtitle: Text(
+                cfg?.instanceName ?? '—',
+                style: EtText.mono(size: EtType.caption, color: p.text2),
+              ),
+            ),
+            const Divider(height: 1),
+            row(
+              Symbols.fingerprint,
+              I18n.t('Peer ID'),
+              status.myPeerId.isEmpty ? '—' : status.myPeerId,
+            ),
+            row(
+              Symbols.lan,
+              I18n.t('Virtual IP'),
+              status.virtualIpCidr ?? '—',
+            ),
+            row(
+              Symbols.public,
+              I18n.t('Public IPv4'),
+              status.publicIpv4 ?? '—',
+            ),
+            row(
+              Symbols.shield,
+              'UDP NAT',
+              status.udpNatType ?? '—',
+              mono: false,
+            ),
+            row(
+              Symbols.shield,
+              'TCP NAT',
+              status.tcpNatType ?? '—',
+              mono: false,
+            ),
+            row(
+              Symbols.alt_route,
+              I18n.t('Exit nodes'),
+              (cfg == null || cfg.exitNodes.isEmpty)
+                  ? '—'
+                  : cfg.exitNodes.join(', '),
+            ),
+            if (status.listeners.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  EtSpace.x4,
+                  EtSpace.x2,
+                  EtSpace.x4,
+                  EtSpace.x1,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      I18n.t('Listeners'),
+                      style: theme.textTheme.labelMedium?.copyWith(color: p.text2),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      status.listeners.join('\n'),
+                      style: EtText.mono(size: EtType.caption, color: p.text),
+                    ),
+                  ],
+                ),
+              ),
+            if (status.coreEvents.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  EtSpace.x4,
+                  EtSpace.x2,
+                  EtSpace.x4,
+                  EtSpace.x1,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      I18n.t('Core events'),
+                      style: theme.textTheme.labelMedium?.copyWith(color: p.text2),
+                    ),
+                    const SizedBox(height: 4),
+                    Container(
+                      constraints: const BoxConstraints(maxHeight: 120),
+                      padding: const EdgeInsets.all(EtSpace.x2),
+                      decoration: BoxDecoration(
+                        color: p.bg,
+                        borderRadius: BorderRadius.circular(EtRadius.sm),
+                      ),
+                      child: SingleChildScrollView(
+                        child: Text(
+                          status.coreEvents.reversed.take(10).join('\n'),
+                          style: EtText.mono(size: EtType.caption, color: p.text2),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (_routeDump != null)
+              Padding(
+                padding: const EdgeInsets.all(EtSpace.x4),
+                child: Container(
+                  padding: const EdgeInsets.all(EtSpace.x3),
+                  decoration: BoxDecoration(
+                    color: p.bg,
+                    borderRadius: BorderRadius.circular(EtRadius.sm),
+                  ),
+                  child: SelectableText(
+                    _routeDump!,
+                    style: EtText.mono(size: EtType.caption, color: p.text),
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                EtSpace.x4,
+                EtSpace.x3,
+                EtSpace.x4,
+                0,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('diagnostics-dump-route'),
+                      icon: _loadingRoute
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Symbols.route, size: 18),
+                      label: Text(I18n.t('Dump route table')),
+                      onPressed: (!state.connected || _loadingRoute)
+                          ? null
+                          : _loadRouteDump,
+                    ),
+                  ),
+                  if (_routeDump != null) ...[
+                    const SizedBox(width: EtSpace.x2),
+                    IconButton(
+                      tooltip: I18n.t('Copy'),
+                      icon: const Icon(Symbols.content_copy),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: _routeDump!));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(I18n.t('Route table copied'))),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

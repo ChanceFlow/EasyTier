@@ -473,7 +473,7 @@ class _ConfigPageState extends State<ConfigPage> {
           tone: EtTone.warn,
           icon: Symbols.edit,
           title: I18n.t('Unsaved changes'),
-          message: 'The draft differs from the saved configuration.',
+          message: I18n.t('The draft differs from the saved configuration.'),
           actions: [
             TextButton(
               onPressed: locked ? null : _resetDraft,
