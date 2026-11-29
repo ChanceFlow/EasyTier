@@ -37,6 +37,7 @@
 //! - `get_version`: copy the linked EasyTier core version string.
 
 mod config_server;
+mod daemon_rpc;
 mod data_plane;
 mod error;
 mod event_callback;
@@ -73,6 +74,20 @@ use std::ffi::{CString, c_char, c_int, c_void};
 #[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn parse_config(cfg_str: *const c_char) -> c_int {
     unsafe { instance_api::parse_config(cfg_str) }
+}
+
+/// Parse a TOML config via the core `TomlConfigLoader` and output normalized JSON
+/// `{ "instanceId": "...", "config": { ... } }` into `out_json`.
+///
+/// # Safety
+/// `cfg_str` and `out_json` must be non-null; caller must release `out_json`
+/// with `free_string`.
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+pub unsafe extern "C" fn parse_config_to_json(
+    cfg_str: *const c_char,
+    out_json: *mut *const c_char,
+) -> c_int {
+    unsafe { instance_api::parse_config_to_json(cfg_str, out_json) }
 }
 
 /// Start one local EasyTier network instance from a TOML config string.
@@ -241,6 +256,31 @@ pub unsafe extern "C" fn call_json_rpc(
             service_name,
             method_name,
             domain_name,
+            payload_json,
+            out_response_json,
+        )
+    }
+}
+
+/// Call a management or instance RPC on an external `easytier-core --rpc-portal`
+/// daemon (`tcp://127.0.0.1:15888`).
+///
+/// # Safety
+/// All pointer arguments must be non-null; caller must free `out_response_json`
+/// using `free_string`.
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+pub unsafe extern "C" fn daemon_call_rpc(
+    addr_url: *const c_char,
+    service_name: *const c_char,
+    method_name: *const c_char,
+    payload_json: *const c_char,
+    out_response_json: *mut *const c_char,
+) -> c_int {
+    unsafe {
+        daemon_rpc::daemon_call_rpc(
+            addr_url,
+            service_name,
+            method_name,
             payload_json,
             out_response_json,
         )

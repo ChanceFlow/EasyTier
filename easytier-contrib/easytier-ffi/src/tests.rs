@@ -744,3 +744,67 @@ fn data_plane_invalid_handle_errors_are_stable() {
         closed
     );
 }
+
+#[test]
+fn parse_config_to_json_decodes_multiline_toml_and_extended_fields() {
+    let toml = CString::new(
+        r#"
+instance_name = "daemon-mesh"
+hostname = "linux-box"
+ipv4 = "10.144.0.7/24"
+exit_nodes = ["10.144.0.4"]
+routes = ["192.168.50.0/24"]
+socks5_proxy = "socks5://127.0.0.1:1080"
+listeners = [
+  "tcp://0.0.0.0:11010",
+  "udp://0.0.0.0:11010",
+]
+
+[network_identity]
+network_name = "office"
+network_secret = "secret"
+
+[flags]
+enable_kcp_proxy = true
+encryption_algorithm = "chacha20"
+"#,
+    )
+    .unwrap();
+    let mut out_ptr: *const c_char = std::ptr::null();
+    assert_eq!(unsafe { parse_config_to_json(toml.as_ptr(), &mut out_ptr) }, 0);
+    assert!(!out_ptr.is_null());
+    let json_str = unsafe { CStr::from_ptr(out_ptr) }.to_string_lossy().into_owned();
+    free_string(out_ptr);
+    let parsed: Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed["config"]["instanceName"], "daemon-mesh");
+    assert_eq!(parsed["config"]["dhcp"], false);
+    assert_eq!(parsed["config"]["virtualIpv4"], "10.144.0.7");
+    assert_eq!(parsed["config"]["networkLength"], 24);
+    assert_eq!(parsed["config"]["exitNodes"][0], "10.144.0.4");
+    assert_eq!(parsed["config"]["manualRoutes"][0], "192.168.50.0/24");
+    assert_eq!(parsed["config"]["socks5Proxy"], "socks5://127.0.0.1:1080");
+    assert_eq!(parsed["config"]["enableKcpProxy"], true);
+    assert_eq!(parsed["config"]["encryptionAlgorithm"], "chacha20");
+}
+
+#[test]
+fn daemon_call_rpc_rejects_empty_address() {
+    let addr = CString::new("").unwrap();
+    let svc = CString::new("api.manage.WebClientService").unwrap();
+    let method = CString::new("list_network_instance").unwrap();
+    let payload = CString::new("{}").unwrap();
+    let mut out_ptr: *const c_char = std::ptr::null();
+    assert_eq!(
+        unsafe {
+            daemon_call_rpc(
+                addr.as_ptr(),
+                svc.as_ptr(),
+                method.as_ptr(),
+                payload.as_ptr(),
+                &mut out_ptr,
+            )
+        },
+        -1
+    );
+    assert!(out_ptr.is_null());
+}

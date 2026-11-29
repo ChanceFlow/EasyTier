@@ -154,6 +154,32 @@ typedef StopConfigServerClientDart = int Function();
 typedef IsConfigServerClientConnectedNative = Int32 Function();
 typedef IsConfigServerClientConnectedDart = int Function();
 
+// `parse_config_to_json(const char*, const char**) -> int`
+typedef ParseConfigToJsonNative = Int32 Function(
+  Pointer<Char> config,
+  Pointer<Pointer<Char>> outJson,
+);
+typedef ParseConfigToJsonDart = int Function(
+  Pointer<Char> config,
+  Pointer<Pointer<Char>> outJson,
+);
+
+// `daemon_call_rpc(addr_url, service, method, payload_json, out_json) -> int`
+typedef DaemonCallRpcNative = Int32 Function(
+  Pointer<Char> addrUrl,
+  Pointer<Char> serviceName,
+  Pointer<Char> methodName,
+  Pointer<Char> payloadJson,
+  Pointer<Pointer<Char>> outResponseJson,
+);
+typedef DaemonCallRpcDart = int Function(
+  Pointer<Char> addrUrl,
+  Pointer<Char> serviceName,
+  Pointer<Char> methodName,
+  Pointer<Char> payloadJson,
+  Pointer<Pointer<Char>> outResponseJson,
+);
+
 // ===== Bindings =====
 
 /// Resolved handles for every `easytier-ffi` symbol the Dart client uses.
@@ -223,7 +249,18 @@ final class EasytierFfiBindings {
           .lookupFunction<
             IsConfigServerClientConnectedNative,
             IsConfigServerClientConnectedDart
-          >('is_config_server_client_connected');
+          >('is_config_server_client_connected'),
+      parseConfigToJson = library.providesSymbol('parse_config_to_json')
+          ? library.lookupFunction<
+              ParseConfigToJsonNative,
+              ParseConfigToJsonDart
+            >('parse_config_to_json')
+          : null,
+      daemonCallRpc = library.providesSymbol('daemon_call_rpc')
+          ? library.lookupFunction<DaemonCallRpcNative, DaemonCallRpcDart>(
+              'daemon_call_rpc',
+            )
+          : null;
 
   final ParseConfigDart parseConfig;
   final RunNetworkInstanceDart runNetworkInstance;
@@ -241,6 +278,8 @@ final class EasytierFfiBindings {
   final StartConfigServerClientDart startConfigServerClient;
   final StopConfigServerClientDart stopConfigServerClient;
   final IsConfigServerClientConnectedDart isConfigServerClientConnected;
+  final ParseConfigToJsonDart? parseConfigToJson;
+  final DaemonCallRpcDart? daemonCallRpc;
 
   // ===== String helpers =====
 

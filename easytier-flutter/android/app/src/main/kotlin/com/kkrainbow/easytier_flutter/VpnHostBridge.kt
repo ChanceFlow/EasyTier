@@ -75,6 +75,7 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
     private var pendingPickFileResult: MethodChannel.Result? = null
     private var pendingSaveFileResult: MethodChannel.Result? = null
     private var pendingSaveContent: String? = null
+    private var pendingImportPayload: Map<String, String>? = null
 
     @Volatile
     private var remoteService: IEasyTierVpnService? = null
@@ -383,6 +384,17 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
                     mainHandler.post { result.success(err) }
                 }
             }
+            "parseConfigToJson" -> {
+                val toml = call.arguments as? String
+                if (toml == null) {
+                    result.error("bad_args", "toml required", null)
+                    return
+                }
+                withService(result) { svc ->
+                    val json = svc.parseConfigToJson(toml)
+                    mainHandler.post { result.success(json) }
+                }
+            }
             "connectInstance" -> {
                 val args = call.arguments as? Map<*, *>
                 val instanceId = args?.get("instanceId") as? String
@@ -625,6 +637,18 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
                     svc.setAutoStartOnBoot(enabled)
                     mainHandler.post { result.success(null) }
                 }
+            }
+            "setAutoTunnelRule" -> {
+                val rule = call.arguments as? String ?: "off"
+                withService(result) { svc ->
+                    svc.setAutoTunnelRule(rule)
+                    mainHandler.post { result.success(null) }
+                }
+            }
+            "consumePendingImport" -> {
+                val payload = pendingImportPayload
+                pendingImportPayload = null
+                result.success(payload)
             }
             "getNetworkTransport" -> {
                 val cm = appContext.getSystemService(ConnectivityManager::class.java)
@@ -898,6 +922,44 @@ internal class VpnHostBridge(context: Context) : EventChannel.StreamHandler {
         try {
             appContext.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         } catch (_: Throwable) {
+        }
+    }
+
+    fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        val data = intent.data ?: return
+        if (action != Intent.ACTION_VIEW) return
+
+        if (data.scheme == "easytier") {
+            val rawToml = data.getQueryParameter("toml")
+                ?: data.getQueryParameter("config")
+            if (!rawToml.isNullOrBlank()) {
+                val payload = mapOf("name" to "easytier.toml", "content" to rawToml)
+                pendingImportPayload = payload
+                eventSink?.success(mapOf("type" to "pendingImport") + payload)
+            }
+            return
+        }
+
+        if (data.scheme == "content" || data.scheme == "file") {
+            ioExecutor.execute {
+                try {
+                    val name = queryDisplayName(data) ?: data.lastPathSegment ?: "imported.toml"
+                    val text = appContext.contentResolver.openInputStream(data)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size > MAX_CONFIG_BYTES) return@execute
+                        bytes.toString(Charsets.UTF_8)
+                    } ?: return@execute
+                    val payload = mapOf("name" to name, "content" to text)
+                    mainHandler.post {
+                        pendingImportPayload = payload
+                        eventSink?.success(mapOf("type" to "pendingImport") + payload)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "failed reading opened config URI: ${t.message}")
+                }
+            }
         }
     }
 

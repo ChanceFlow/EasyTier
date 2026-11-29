@@ -11,6 +11,7 @@ internal object VpnStateStore {
     private const val PREFS_NAME = "easytier_vpn_state"
     private const val KEY_WANT_RUNNING = "want_running"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
+    private const val KEY_AUTO_TUNNEL_RULE = "auto_tunnel_rule"
     private const val KEY_INSTANCE_ID = "instance_id"
     private const val KEY_SESSION_NAME = "session_name"
     private const val KEY_IPV4_CIDR = "ipv4_cidr"
@@ -28,6 +29,19 @@ internal object VpnStateStore {
     fun isAutoStartOnBoot(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_AUTO_START_ON_BOOT, false)
+
+    @Synchronized
+    fun setAutoTunnelRule(context: Context, rule: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_AUTO_TUNNEL_RULE, rule)
+            .commit()
+    }
+
+    @Synchronized
+    fun getAutoTunnelRule(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_AUTO_TUNNEL_RULE, "off") ?: "off"
 
     @Synchronized
     fun saveVpnOptions(context: Context, options: VpnOptions) {

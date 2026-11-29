@@ -1,6 +1,9 @@
 use std::ffi::{CString, c_char, c_int};
 
-use easytier::common::config::{ConfigFileControl, TomlConfigLoader};
+use easytier::{
+    common::config::{ConfigFileControl, ConfigLoader as _, TomlConfigLoader},
+    proto::acl::{Action as AclAction, ChainType as AclChainType, Protocol as AclProtocol},
+};
 
 use crate::{
     config_server::{in_config_server_callback, wait_for_config_server_delivery},
@@ -51,6 +54,189 @@ pub(crate) unsafe fn parse_config(cfg_str: *const std::ffi::c_char) -> std::ffi:
         return -1;
     }
 
+    0
+}
+
+/// # Safety
+/// Parse a TOML config via the authoritative core `TomlConfigLoader` and
+/// write `{ "instanceId": ..., "config": ... }` JSON into `out_json`.
+pub(crate) unsafe fn parse_config_to_json(
+    cfg_str: *const c_char,
+    out_json: *mut *const c_char,
+) -> c_int {
+    if out_json.is_null() {
+        set_error_msg("out_json is null");
+        return -1;
+    }
+    unsafe {
+        *out_json = std::ptr::null();
+    }
+    if cfg_str.is_null() {
+        set_error_msg("cfg_str is null");
+        return -1;
+    }
+
+    let raw = unsafe { std::ffi::CStr::from_ptr(cfg_str) }
+        .to_string_lossy()
+        .into_owned();
+    let cfg = match TomlConfigLoader::new_from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            set_error_msg(&format!("failed to parse config: {}", e));
+            return -1;
+        }
+    };
+
+    let flags = cfg.get_flags();
+    let identity = cfg.get_network_identity();
+    let ipv4 = cfg.get_ipv4();
+    let (virtual_ipv4, network_length) = match ipv4 {
+        Some(inet) => (inet.address().to_string(), inet.network_length() as u32),
+        None => (String::new(), 24),
+    };
+
+    let peer_urls: Vec<String> = cfg.get_peers().into_iter().map(|p| p.uri.to_string()).collect();
+    let listener_urls: Vec<String> = cfg
+        .get_listeners()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    let exit_nodes: Vec<String> = cfg.get_exit_nodes().into_iter().map(|ip| ip.to_string()).collect();
+    let manual_routes: Vec<String> = cfg
+        .get_routes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.to_string())
+        .collect();
+    let socks5_proxy = cfg
+        .get_socks5_portal()
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    let mapped_listeners: Vec<String> = cfg
+        .get_mapped_listeners()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    let stun_servers = cfg.get_stun_servers().unwrap_or_default();
+    let proxy_cidrs: Vec<String> = cfg
+        .get_proxy_cidrs()
+        .into_iter()
+        .map(|c| match c.mapped_cidr {
+            Some(mapped) => format!("{}->{}", c.cidr, mapped),
+            None => c.cidr.to_string(),
+        })
+        .collect();
+    let port_forwards: Vec<serde_json::Value> = cfg
+        .get_port_forwards()
+        .into_iter()
+        .map(|f| {
+            serde_json::json!({
+                "proto": f.proto,
+                "local": f.bind_addr.to_string(),
+                "remote": f.dst_addr.to_string(),
+            })
+        })
+        .collect();
+
+    let mut acl_rules = Vec::<serde_json::Value>::new();
+    if let Some(acl) = cfg.get_acl()
+        && let Some(acl_v1) = acl.acl_v1
+    {
+        for chain in acl_v1.chains {
+            let chain_name = match AclChainType::try_from(chain.chain_type) {
+                Ok(AclChainType::Outbound) => "outbound",
+                Ok(AclChainType::Forward) => "forward",
+                _ => "inbound",
+            };
+            for rule in chain.rules {
+                let action = match AclAction::try_from(rule.action) {
+                    Ok(AclAction::Drop) => "deny",
+                    _ => "allow",
+                };
+                let protocol = match AclProtocol::try_from(rule.protocol) {
+                    Ok(AclProtocol::Tcp) => "tcp",
+                    Ok(AclProtocol::Udp) => "udp",
+                    Ok(AclProtocol::Icmp) => "icmp",
+                    Ok(AclProtocol::IcmPv6) => "icmpv6",
+                    _ => "any",
+                };
+                let src = rule
+                    .source_ips
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "0.0.0.0/0".to_owned());
+                let dst = rule
+                    .destination_ips
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "0.0.0.0/0".to_owned());
+                acl_rules.push(serde_json::json!({
+                    "action": action,
+                    "protocol": protocol,
+                    "chain": chain_name,
+                    "source": src,
+                    "destination": dst,
+                    "ports": rule.ports.join(","),
+                    "comment": if rule.description.is_empty() { rule.name } else { rule.description },
+                }));
+            }
+        }
+    }
+
+    let instance_id = cfg.get_id().to_string();
+    let json = serde_json::json!({
+        "instanceId": instance_id,
+        "config": {
+            "instanceName": cfg.get_inst_name(),
+            "hostname": cfg.get_hostname(),
+            "networkName": identity.network_name,
+            "networkSecret": identity.network_secret.unwrap_or_default(),
+            "dhcp": cfg.get_dhcp(),
+            "virtualIpv4": virtual_ipv4,
+            "networkLength": network_length,
+            "peerUrls": peer_urls,
+            "listenerUrls": listener_urls,
+            "disableEncryption": !flags.enable_encryption,
+            "disableIpv6": !flags.enable_ipv6,
+            "mtu": flags.mtu,
+            "latencyFirst": flags.latency_first,
+            "multiThread": flags.multi_thread,
+            "devName": flags.dev_name,
+            "useSmoltcp": flags.use_smoltcp,
+            "bindDevice": flags.bind_device,
+            "noTun": flags.no_tun,
+            "enablePrivateMode": flags.private_mode,
+            "enableMagicDns": flags.accept_dns,
+            "disableP2p": flags.disable_p2p,
+            "p2pOnly": flags.p2p_only,
+            "relayAllPeerRpc": flags.relay_all_peer_rpc,
+            "enableExitNode": flags.enable_exit_node,
+            "exitNodes": exit_nodes,
+            "manualRoutes": manual_routes,
+            "socks5Proxy": socks5_proxy,
+            "mappedListeners": mapped_listeners,
+            "stunServers": stun_servers,
+            "encryptionAlgorithm": flags.encryption_algorithm,
+            "enableKcpProxy": flags.enable_kcp_proxy,
+            "enableQuicProxy": flags.enable_quic_proxy,
+            "proxyCidrs": proxy_cidrs,
+            "portForwards": port_forwards,
+            "aclRules": acl_rules,
+        }
+    })
+    .to_string();
+
+    let c_json = match CString::new(json) {
+        Ok(value) => value,
+        Err(err) => {
+            set_error_msg(&format!("failed to encode config JSON: {}", err));
+            return -1;
+        }
+    };
+    unsafe {
+        *out_json = c_json.into_raw();
+    }
     0
 }
 

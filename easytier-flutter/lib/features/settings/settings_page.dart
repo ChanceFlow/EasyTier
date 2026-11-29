@@ -1,9 +1,14 @@
-import 'package:flutter/material.dart';
+import 'dart:io';
 
-import '../../core/i18n/i18n.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/client/android/android_binder_core_client.dart';
 import '../../core/client/core_client.dart';
+import '../../core/client/daemon/rpc_daemon_core_client.dart';
+import '../../core/client/ffi/ffi_core_client.dart';
+import '../../core/i18n/i18n.dart';
 import '../../core/platform/app_directories.dart';
 import '../../core/state/app_preferences.dart';
 import '../../core/state/app_state.dart';
@@ -13,7 +18,7 @@ import 'logs_page.dart';
 import 'settings_widgets.dart';
 import 'split_tunneling_page.dart';
 
-const _appVersion = '2.6.4+17';
+const _appVersion = '2.6.4+18';
 const _logLevels = ['off', 'warn', 'info', 'debug', 'trace'];
 
 /// Settings — global application preferences, core runtime diagnostics, and
@@ -196,18 +201,43 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget _coreGroup(AppState state) {
     final p = context.et;
     final hasServer = state.configServerUrl.isNotEmpty;
+    final isBinder = state.client is AndroidBinderCoreClient;
+    final isDaemon = state.client is RpcDaemonCoreClient;
+    final canSwitchDesktopMode =
+        !kIsWeb &&
+        !Platform.isAndroid &&
+        (state.client is FfiCoreClient || isDaemon);
+    final execSubtitle = isBinder
+        ? I18n.t('Isolated :vpn service process (JNI)')
+        : isDaemon
+        ? '${I18n.t('Daemon RPC')} · ${state.daemonRpcAddress}'
+        : I18n.t('In-process FFI tunnel');
+    final execBadge = isBinder
+        ? I18n.t('Isolated (:vpn)')
+        : isDaemon
+        ? I18n.t('Daemon RPC')
+        : I18n.t('Normal (in-process)');
+
     return SettingsGroup(
       title: I18n.t('Core & Networking'),
       children: [
         SettingsRow(
+          key: const Key('settings-exec-mode-row'),
           icon: Symbols.memory,
           tone: EtTone.success,
           title: I18n.t('Execution mode'),
-          subtitle: I18n.t('In-process FFI tunnel'),
-          trailing: EtBadge(
-            label: I18n.t('Normal (in-process)'),
-            tone: EtTone.success,
+          subtitle: execSubtitle,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              EtBadge(label: execBadge, tone: EtTone.success),
+              if (canSwitchDesktopMode) ...[
+                const SizedBox(width: EtSpace.x1),
+                Icon(Symbols.chevron_right, size: 18, color: p.text2),
+              ],
+            ],
           ),
+          onTap: canSwitchDesktopMode ? () => _openDaemonSheet(state) : null,
         ),
         const SettingsDivider(),
         SettingsRow(
@@ -592,6 +622,97 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (saved != null && mounted) {
       await state.setConfigServerUrl(saved);
+    }
+  }
+
+  Future<void> _openDaemonSheet(AppState state) async {
+    var mode = state.executionMode;
+    final controller = TextEditingController(text: state.daemonRpcAddress);
+    final result = await showEtSheet<({String mode, String address})>(
+      context: context,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setSheetState) {
+          final p = sheetCtx.et;
+          final text = Theme.of(sheetCtx).textTheme;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(
+              EtSpace.x5,
+              EtSpace.x2,
+              EtSpace.x5,
+              EtSpace.x5,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  I18n.t('Execution mode'),
+                  style: text.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: EtSpace.x1),
+                Text(
+                  I18n.t(
+                    'Desktop clients can run in-process or connect to an elevated easytier-core --rpc-portal daemon.',
+                  ),
+                  style: text.bodySmall?.copyWith(color: p.text2),
+                ),
+                const SizedBox(height: EtSpace.x3),
+                SegmentedButton<String>(
+                  segments: [
+                    ButtonSegment(
+                      value: 'in_process',
+                      label: Text(I18n.t('In-process')),
+                    ),
+                    ButtonSegment(
+                      value: 'daemon',
+                      label: Text(I18n.t('Daemon RPC')),
+                    ),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (next) =>
+                      setSheetState(() => mode = next.first),
+                ),
+                if (mode == 'daemon') ...[
+                  const SizedBox(height: EtSpace.x3),
+                  EtTextField(
+                    label: I18n.t('Daemon RPC address'),
+                    controller: controller,
+                    hint: '127.0.0.1:15888',
+                    mono: true,
+                  ),
+                ],
+                const SizedBox(height: EtSpace.x4),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(sheetCtx).pop(),
+                      child: Text(I18n.t('Cancel')),
+                    ),
+                    const SizedBox(width: EtSpace.x2),
+                    FilledButton(
+                      onPressed: () => Navigator.of(sheetCtx).pop((
+                        mode: mode,
+                        address: controller.text.trim(),
+                      )),
+                      child: Text(I18n.t('Save')),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+    if (result != null && mounted) {
+      state.setDesktopExecutionMode(
+        result.mode,
+        daemonAddress: result.address,
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(I18n.t('Saved. Restart app to apply execution mode.'))),
+      );
     }
   }
 }

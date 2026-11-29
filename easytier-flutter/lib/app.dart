@@ -3,12 +3,14 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 
 import 'core/i18n/i18n.dart';
+import 'core/models/models.dart';
 import 'core/state/app_state.dart';
 import 'core/system_ui.dart';
 import 'core/theme/theme.dart';
 import 'core/ui/ui.dart';
 import 'features/activity/activity_page.dart';
 import 'features/config/config_page.dart';
+import 'features/config/source_editor_page.dart';
 import 'features/devices/devices_page.dart';
 import 'features/home/home_page.dart';
 import 'features/settings/settings_page.dart';
@@ -103,6 +105,7 @@ class AppRoot extends StatefulWidget {
 
 class _AppRootState extends State<AppRoot> {
   bool _bootstrapped = false;
+  bool _openingImport = false;
 
   @override
   void didChangeDependencies() {
@@ -116,10 +119,46 @@ class _AppRootState extends State<AppRoot> {
     }
   }
 
+  void _maybeOpenPendingImport(AppState state) {
+    if (_openingImport || state.pendingImportToml == null || !state.initialized) {
+      return;
+    }
+    final raw = state.takePendingImport();
+    if (raw == null) return;
+    _openingImport = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        if (!mounted) return;
+        final base = state.activeConfig ??
+            NetworkConfig(
+              instanceName: 'imported-${state.instances.length + 1}',
+              hostname: 'device',
+              networkName: 'Imported Network',
+            );
+        final applied = await Navigator.of(context).push<NetworkConfig>(
+          MaterialPageRoute<NetworkConfig>(
+            builder: (_) => SourceEditorPage(
+              initial: base,
+              instanceId: state.activeId ?? '',
+              initialSource: raw,
+            ),
+          ),
+        );
+        if (applied != null && mounted) {
+          await state.saveConfig(applied);
+          state.setDestination(EtDestination.config);
+        }
+      } finally {
+        _openingImport = false;
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     if (!state.initialized) return const _Splash();
+    _maybeOpenPendingImport(state);
 
     return EtShell(
       current: state.destination,

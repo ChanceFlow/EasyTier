@@ -149,6 +149,39 @@ abstract final class AppDirectories {
     }
   }
 
+  /// Syncs the Auto-Tunnel rule (`off | cellularOnly | alwaysOn`) to `:vpn`
+  /// so `AutoTunnelJobService` reacts even when the UI process is closed.
+  static Future<void> setAutoTunnelRule(String rule) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('setAutoTunnelRule', rule);
+    } on MissingPluginException {
+      // Non-Android / test environment.
+    } on PlatformException {
+      // Ignore if :vpn service is not bound yet.
+    }
+  }
+
+  /// Drains any pending `.toml`/`.conf` or `easytier://` payload opened via
+  /// Android `ACTION_VIEW`.
+  static Future<PickedConfigFile?> consumePendingImport() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'consumePendingImport',
+      );
+      if (raw == null) return null;
+      final content = raw['content'];
+      if (content is! String || content.trim().isEmpty) return null;
+      final name = raw['name'] is String ? raw['name'] as String : 'imported.toml';
+      return PickedConfigFile(name: name, content: content);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Reads the current default physical network transport (`wifi`, `cellular`,
   /// `ethernet`, `other`, `none`).
   static Future<String?> getNetworkTransport() async {

@@ -1,21 +1,20 @@
 name: EasyTier Flutter Client
 
-# The Flutter client (easytier-flutter/) replaces the deprecated Tauri GUI.
-# This workflow is intentionally cheap: static analysis + deterministic widget
-# tests + goldens. Native builds (Rust cdylib via cargo-ndk, APK/appimage) need
-# the toolchain matrix and land in a follow-up workflow.
-
 on:
   push:
     branches: ["develop", "main", "releases/**"]
     paths:
       - "easytier-flutter/**"
+      - "easytier-contrib/easytier-ffi/**"
+      - "easytier-contrib/easytier-android-jni/**"
       - "design-system/easytier-flutter/**"
       - ".github/workflows/flutter.yml"
   pull_request:
     branches: ["develop", "main"]
     paths:
       - "easytier-flutter/**"
+      - "easytier-contrib/easytier-ffi/**"
+      - "easytier-contrib/easytier-android-jni/**"
       - "design-system/easytier-flutter/**"
       - ".github/workflows/flutter.yml"
   workflow_dispatch: {}
@@ -42,19 +41,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
 
       - name: pub get
-        working-directory: easytier-flutter
         run: flutter pub get
 
       - name: analyze
-        working-directory: easytier-flutter
         run: flutter analyze
 
-      - name: widget tests (no goldens yet)
-        working-directory: easytier-flutter
+      - name: unit & widget tests
         run: flutter test --exclude-tags golden
 
       - name: design tokens contrast (M3 + WCAG)
-        working-directory: easytier-flutter
         run: flutter test tool/check_tokens.dart
 
   goldens:
@@ -75,15 +70,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
 
       - name: pub get
-        working-directory: easytier-flutter
         run: flutter pub get
 
-      # Goldens are rendered with the bundled fonts (no host fonts needed), so
-      # no font installation step is required. CI *verifies* the committed
-      # images; regenerating them is a reviewed local action
-      # (`flutter test --update-goldens test/golden_test.dart`).
       - name: verify goldens
-        working-directory: easytier-flutter
         run: flutter test test/golden_test.dart
 
       - name: upload goldens
@@ -92,3 +81,73 @@ jobs:
           name: flutter-goldens
           path: easytier-flutter/test/goldens/
           if-no-files-found: error
+
+  rust-ffi-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc & libclang
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev
+      - name: Run easytier-ffi tests
+        run: cargo test -p easytier-ffi --lib
+
+  build-android:
+    runs-on: ubuntu-latest
+    needs: [analyze-test, rust-ffi-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install native deps & cargo-ndk
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev
+          cargo install cargo-ndk --locked
+      - name: Build easytier-android-jni (arm64-v8a, armeabi-v7a, x86_64)
+        run: |
+          cargo ndk \
+            -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o easytier-flutter/android/app/src/main/jniLibs \
+            build -p easytier-android-jni --release
+      - name: Build Flutter release APK (:vpn JNI)
+        working-directory: easytier-flutter
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --dart-define=EASYTIER_USE_FFI=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easytier-flutter-android-apks
+          path: easytier-flutter/build/app/outputs/flutter-apk/*.apk
+
+  build-linux:
+    runs-on: ubuntu-latest
+    needs: [analyze-test, rust-ffi-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop deps
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev libgtk-3-dev clang cmake ninja-build pkg-config liblzma-dev
+      - name: Build easytier-ffi & Flutter Linux bundle
+        working-directory: easytier-flutter
+        run: |
+          bash tool/build_native.sh --release
+          flutter pub get
+          flutter build linux --release --dart-define=EASYTIER_USE_FFI=true
+          cp build/native/libeasytier_ffi.so build/linux/x64/release/bundle/lib/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easytier-flutter-linux-x64
+          path: easytier-flutter/build/linux/x64/release/bundle/

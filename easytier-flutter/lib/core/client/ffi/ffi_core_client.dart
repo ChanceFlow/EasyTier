@@ -38,7 +38,8 @@ class FfiCoreClient
         TunFdCapable,
         StorageAwareCoreClient,
         ConfigServerCapable,
-        DiagnosticsCapable {
+        DiagnosticsCapable,
+        TomlParserCapable {
   FfiCoreClient({
     EasytierFfi? native,
     String? configDirectory,
@@ -436,6 +437,45 @@ class FfiCoreClient
     // notify Dart so it pulls authoritative snapshots via listInstances().
     if (_disposed || _configServerUpdates.isClosed) return;
     _configServerUpdates.add(null);
+  }
+
+  @override
+  Future<({String? instanceId, NetworkConfig config})> parseTomlToConfig(
+    String toml,
+  ) async {
+    _ensureInitialized();
+    final fn = _bindings.parseConfigToJson;
+    if (fn == null) {
+      throw CoreClientException(
+        'Loaded native library does not export parse_config_to_json.',
+      );
+    }
+    final cfgPtr = _bindings.allocateCString(toml);
+    final outSlot = _bindings.allocatePointerSlot();
+    try {
+      final rc = fn(cfgPtr, outSlot);
+      if (rc != 0) {
+        throw CoreClientException(
+          _bindings.takeLastError() ?? 'Failed to parse TOML configuration.',
+        );
+      }
+      final ptr = outSlot.value;
+      if (ptr == nullptr) {
+        throw CoreClientException('parse_config_to_json returned null.');
+      }
+      final jsonText = _bindings.copyCString(ptr);
+      _bindings.freeString(ptr);
+      final decoded = jsonDecode(jsonText) as Map<String, dynamic>;
+      return (
+        instanceId: decoded['instanceId'] as String?,
+        config: configFromJson(
+          Map<String, dynamic>.from(decoded['config'] as Map),
+        ),
+      );
+    } finally {
+      _bindings.freeCString(cfgPtr);
+      _bindings.freeNative(outSlot);
+    }
   }
 
   @override

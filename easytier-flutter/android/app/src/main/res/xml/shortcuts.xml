@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="connect_vpn"
+        android:enabled="true"
+        android:icon="@drawable/vpn_tile_icon"
+        android:shortcutShortLabel="@string/shortcut_connect_short"
+        android:shortcutLongLabel="@string/shortcut_connect_long">
+        <intent
+            android:action="com.kkrainbow.easytier_flutter.action.SHORTCUT_CONNECT"
+            android:targetPackage="com.kkrainbow.easytier_flutter"
+            android:targetClass="com.kkrainbow.easytier_flutter.ShortcutTrampolineActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="disconnect_vpn"
+        android:enabled="true"
+        android:icon="@drawable/vpn_tile_icon"
+        android:shortcutShortLabel="@string/shortcut_disconnect_short"
+        android:shortcutLongLabel="@string/shortcut_disconnect_long">
+        <intent
+            android:action="com.kkrainbow.easytier_flutter.action.SHORTCUT_DISCONNECT"
+            android:targetPackage="com.kkrainbow.easytier_flutter"
+            android:targetClass="com.kkrainbow.easytier_flutter.ShortcutTrampolineActivity" />
+    </shortcut>
+</shortcuts>

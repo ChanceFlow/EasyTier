@@ -20,7 +20,8 @@ class AndroidBinderCoreClient
         StorageAwareCoreClient,
         ConfigServerCapable,
         DiagnosticsCapable,
-        VpnOptionsAwareCoreClient {
+        VpnOptionsAwareCoreClient,
+        TomlParserCapable {
   AndroidBinderCoreClient({
     MethodChannel? serviceChannel,
     EventChannel? eventChannel,
@@ -387,6 +388,26 @@ class AndroidBinderCoreClient
       );
     }
     return _configServerConnected;
+  }
+
+  @override
+  Future<({String? instanceId, NetworkConfig config})> parseTomlToConfig(
+    String toml,
+  ) async {
+    final jsonText = await _service.invokeMethod<String>(
+      'parseConfigToJson',
+      toml,
+    );
+    if (jsonText == null || jsonText.isEmpty) {
+      throw StateError('parseConfigToJson returned empty result.');
+    }
+    final decoded = jsonDecode(jsonText) as Map<String, dynamic>;
+    return (
+      instanceId: decoded['instanceId'] as String?,
+      config: FfiCoreClient.configFromJson(
+        Map<String, dynamic>.from(decoded['config'] as Map),
+      ),
+    );
   }
 
   @override

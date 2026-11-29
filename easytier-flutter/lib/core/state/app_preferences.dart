@@ -74,6 +74,8 @@ class AppPreferences {
     this.bypassLan = true,
     this.splitTunnelMode = SplitTunnelMode.all,
     this.splitTunnelPackages = const <String>[],
+    this.executionMode = 'in_process',
+    this.daemonRpcAddress = '127.0.0.1:15888',
   });
 
   final ThemeMode themeMode;
@@ -87,6 +89,8 @@ class AppPreferences {
   final bool bypassLan;
   final SplitTunnelMode splitTunnelMode;
   final List<String> splitTunnelPackages;
+  final String executionMode;
+  final String daemonRpcAddress;
 
   AppPreferences copyWith({
     ThemeMode? themeMode,
@@ -101,6 +105,8 @@ class AppPreferences {
     bool? bypassLan,
     SplitTunnelMode? splitTunnelMode,
     List<String>? splitTunnelPackages,
+    String? executionMode,
+    String? daemonRpcAddress,
   }) => AppPreferences(
     themeMode: themeMode ?? this.themeMode,
     localeCode: localeCode ?? this.localeCode,
@@ -115,6 +121,8 @@ class AppPreferences {
     bypassLan: bypassLan ?? this.bypassLan,
     splitTunnelMode: splitTunnelMode ?? this.splitTunnelMode,
     splitTunnelPackages: splitTunnelPackages ?? this.splitTunnelPackages,
+    executionMode: executionMode ?? this.executionMode,
+    daemonRpcAddress: daemonRpcAddress ?? this.daemonRpcAddress,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -130,6 +138,8 @@ class AppPreferences {
     'bypassLan': bypassLan,
     'splitTunnelMode': splitTunnelMode.wireName,
     'splitTunnelPackages': splitTunnelPackages,
+    'executionMode': executionMode,
+    'daemonRpcAddress': daemonRpcAddress,
   };
 
   static AppPreferences fromJson(Map<String, dynamic> json) {
@@ -164,6 +174,12 @@ class AppPreferences {
       bypassLan: json['bypassLan'] is bool ? json['bypassLan'] as bool : true,
       splitTunnelMode: SplitTunnelMode.fromWire(json['splitTunnelMode']),
       splitTunnelPackages: pkgs,
+      executionMode: (json['executionMode'] as String?) == 'daemon'
+          ? 'daemon'
+          : 'in_process',
+      daemonRpcAddress: (json['daemonRpcAddress'] as String?)?.trim().isNotEmpty == true
+          ? (json['daemonRpcAddress'] as String).trim()
+          : '127.0.0.1:15888',
     );
   }
 

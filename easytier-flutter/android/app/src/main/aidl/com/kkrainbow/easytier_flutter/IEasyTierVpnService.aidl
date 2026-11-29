@@ -12,6 +12,7 @@ interface IEasyTierVpnService {
     String saveConfigJson(String instanceId, String configJson, String toml);
     void deleteInstance(String id);
     String validateToml(String toml);
+    String parseConfigToJson(String toml);
 
     void connectInstance(String instanceId, String vpnOptionsJson);
     void cancelConnect();
@@ -28,5 +29,6 @@ interface IEasyTierVpnService {
     void setCoreLogLevel(String level);
     void setAutoStartOnBoot(boolean enabled);
     boolean isAutoStartOnBoot();
+    void setAutoTunnelRule(String rule);
     String getVpnStatusJson();
 }

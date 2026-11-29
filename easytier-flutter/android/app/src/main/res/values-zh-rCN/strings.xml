@@ -17,4 +17,10 @@
     <string name="vpn_tile_label">EasyTier VPN</string>
     <string name="vpn_tile_state_on">已连接</string>
     <string name="vpn_tile_state_off">未连接</string>
+
+    <!-- App shortcuts -->
+    <string name="shortcut_connect_short">连接</string>
+    <string name="shortcut_connect_long">连接 EasyTier VPN</string>
+    <string name="shortcut_disconnect_short">断开</string>
+    <string name="shortcut_disconnect_long">断开 EasyTier VPN</string>
 </resources>

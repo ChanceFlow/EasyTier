@@ -3,7 +3,7 @@ use std::{ffi::CStr, ptr};
 use easytier::proto::api::manage::{NetworkInstanceRunningInfo, NetworkInstanceRunningInfoMap};
 use easytier_ffi::{
     KeyValuePair, collect_network_infos, delete_network_instance, free_string, list_instance,
-    parse_config, retain_network_instance, run_network_instance, set_tun_fd,
+    parse_config, parse_config_to_json, retain_network_instance, run_network_instance, set_tun_fd,
 };
 use jni::JNIEnv;
 use jni::objects::{JClass, JObjectArray, JString};
@@ -54,6 +54,43 @@ pub(crate) fn parse_config_jni(mut env: JNIEnv, _class: JClass, config: JString)
             throw_exception(&mut env, &error);
         }
         result
+    }
+}
+
+pub(crate) fn parse_config_to_json_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    let config_cstr = match jstring_to_cstring(&mut env, &config) {
+        Ok(cstr) => cstr,
+        Err(e) => {
+            throw_exception(&mut env, &format!("Invalid config string: {}", e));
+            return ptr::null_mut();
+        }
+    };
+    let mut out_ptr: *const std::ffi::c_char = ptr::null();
+    unsafe {
+        let rc = parse_config_to_json(config_cstr.as_ptr(), &mut out_ptr);
+        if rc != 0 {
+            if let Some(error) = get_last_error() {
+                throw_exception(&mut env, &error);
+            }
+            return ptr::null_mut();
+        }
+        if out_ptr.is_null() {
+            throw_exception(&mut env, "parse_config_to_json returned null");
+            return ptr::null_mut();
+        }
+        let json = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
+        free_string(out_ptr);
+        match env.new_string(&json) {
+            Ok(jstr) => jstr.into_raw(),
+            Err(_) => {
+                throw_exception(&mut env, "Failed to allocate config JSON string");
+                ptr::null_mut()
+            }
+        }
     }
 }
 

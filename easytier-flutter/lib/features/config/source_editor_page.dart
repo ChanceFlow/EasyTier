@@ -4,29 +4,26 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/client/core_client.dart';
 import '../../core/config/canonical_toml.dart';
 import '../../core/i18n/i18n.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/app_directories.dart';
+import '../../core/state/app_state.dart';
 import '../../core/theme/theme.dart';
 import '../../core/ui/ui.dart';
 
-/// Full-screen editor for the network configuration as TOML source.
-///
-/// This is a real source-file workflow, not a read-only preview: the text is
-/// parsed locally, validated, and the result is applied back to the form draft
-/// (the user still presses Save before anything reaches the core). Unknown keys
-/// are tolerated and listed as warnings; syntax errors block Apply and name the
-/// offending line.
 class SourceEditorPage extends StatefulWidget {
   const SourceEditorPage({
     super.key,
     required this.initial,
     required this.instanceId,
+    this.initialSource,
   });
 
   final NetworkConfig initial;
   final String instanceId;
+  final String? initialSource;
 
   @override
   State<SourceEditorPage> createState() => _SourceEditorPageState();
@@ -42,9 +39,41 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
   void initState() {
     super.initState();
     _controller = TextEditingController(
-      text: encodeConfigToml(widget.initial, instanceId: widget.instanceId),
+      text:
+          widget.initialSource ??
+          encodeConfigToml(widget.initial, instanceId: widget.instanceId),
     );
     _result = parseConfigToml(_controller.text, base: widget.initial);
+  }
+
+  Future<void> _parseWithCore(TomlParserCapable parser) async {
+    try {
+      final parsed = await parser.parseTomlToConfig(_source);
+      if (!mounted) return;
+      final normalized = encodeConfigToml(
+        parsed.config,
+        instanceId: parsed.instanceId ?? widget.instanceId,
+      );
+      setState(() {
+        _controller.text = normalized;
+        _controller.selection = TextSelection.collapsed(
+          offset: normalized.length,
+        );
+        _result = TomlParseResult(
+          config: parsed.config,
+          instanceId: parsed.instanceId ?? widget.instanceId,
+        );
+      });
+      EtHaptics.selection();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(I18n.t('Parsed with EasyTier core.'))),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$error')),
+      );
+    }
   }
 
   @override
@@ -210,6 +239,10 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
     final unsupported = _result.unsupported;
     final warnings = _result.warnings;
     final lineCount = _source.isEmpty ? 1 : '\n'.allMatches(_source).length + 1;
+    final scopeState = AppScope.maybeOf(context);
+    final coreParser = scopeState?.client is TomlParserCapable
+        ? scopeState!.client as TomlParserCapable
+        : null;
 
     return Scaffold(
       backgroundColor: p.bg,
@@ -270,6 +303,12 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
               message: errors.length == 1
                   ? 'Fix the syntax error to apply this source.'
                   : '${errors.length} problems — first at line ${errors.first.line}.',
+              trailing: coreParser == null
+                  ? null
+                  : TextButton(
+                      onPressed: () => _parseWithCore(coreParser),
+                      child: Text(I18n.t('Use core parser')),
+                    ),
             )
           else if (unsupported.isNotEmpty)
             _SourceBanner(
@@ -279,6 +318,12 @@ class _SourceEditorPageState extends State<SourceEditorPage> {
                   '${unsupported.length} unsupported field${unsupported.length == 1 ? '' : 's'}',
               message:
                   'Line ${unsupported.first.line}: ${unsupported.first.message} Remove to apply in this editor.',
+              trailing: coreParser == null
+                  ? null
+                  : TextButton(
+                      onPressed: () => _parseWithCore(coreParser),
+                      child: Text(I18n.t('Use core parser')),
+                    ),
             )
           else if (warnings.isNotEmpty)
             _SourceBanner(
@@ -366,12 +411,14 @@ class _SourceBanner extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.message,
+    this.trailing,
   });
 
   final EtTone tone;
   final IconData icon;
   final String title;
   final String message;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -387,6 +434,7 @@ class _SourceBanner extends StatelessWidget {
         icon: icon,
         title: title,
         message: message,
+        actions: trailing == null ? const [] : [trailing!],
       ),
     );
   }

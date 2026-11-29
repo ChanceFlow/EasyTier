@@ -93,6 +93,7 @@ class EasyTierVpnService : VpnService() {
 
         const val ACTION_START = "com.kkrainbow.easytier_flutter.action.VPN_START"
         const val ACTION_BOOT_RESTORE = "com.kkrainbow.easytier_flutter.action.VPN_BOOT_RESTORE"
+        const val ACTION_AUTO_TUNNEL = "com.kkrainbow.easytier_flutter.action.VPN_AUTO_TUNNEL"
         const val ACTION_TILE_TOGGLE = "com.kkrainbow.easytier_flutter.action.VPN_TILE_TOGGLE"
         const val ACTION_DISCONNECT = VpnNotification.ACTION_DISCONNECT
 
@@ -286,6 +287,9 @@ class EasyTierVpnService : VpnService() {
             ACTION_BOOT_RESTORE -> {
                 return handleRestoreStart(allowAutoBoot = true)
             }
+            ACTION_AUTO_TUNNEL -> {
+                return handleAutoTunnelStart()
+            }
             null, SERVICE_INTERFACE -> {
                 return handleRestoreStart(allowAutoBoot = false)
             }
@@ -309,6 +313,25 @@ class EasyTierVpnService : VpnService() {
         }
         currentVpnOptions = VpnStateStore.loadVpnOptions(this)
         startConnectAsync(entry.id, currentVpnOptions)
+        return START_STICKY
+    }
+
+    private fun handleAutoTunnelStart(): Int {
+        enterForeground(VpnNotification.State(connected = false, reconnecting = true))
+        configStore.load()
+        val entries = configStore.all()
+        val targetId = VpnStateStore.loadLastInstanceId(this)
+            ?.takeIf { id -> entries.any { it.id == id } }
+            ?: entries.firstOrNull()?.id
+        if (targetId == null || prepare(this) != null) {
+            stopSelfSafely()
+            return START_NOT_STICKY
+        }
+        if (isForegroundService && activeInstanceId == targetId) {
+            return START_STICKY
+        }
+        currentVpnOptions = VpnStateStore.loadVpnOptions(this)
+        startConnectAsync(targetId, currentVpnOptions)
         return START_STICKY
     }
 
@@ -854,6 +877,7 @@ class EasyTierVpnService : VpnService() {
                 lastTransport = transportOf(cm, network)
                 updateUnderlyingNetwork(network)
                 if (previous != null && previous != handle) {
+                    handleAutoTunnelDisconnectIfNeeded(lastTransport)
                     broadcastCoreEvent(
                         JSONObject().apply {
                             put("event", "network_changed")
@@ -868,6 +892,7 @@ class EasyTierVpnService : VpnService() {
                 if (next != lastTransport) {
                     lastTransport = next
                     updateUnderlyingNetwork(network)
+                    handleAutoTunnelDisconnectIfNeeded(next)
                     broadcastCoreEvent(
                         JSONObject().apply {
                             put("event", "network_changed")
@@ -896,6 +921,15 @@ class EasyTierVpnService : VpnService() {
             cm.registerDefaultNetworkCallback(callback)
             networkCallback = callback
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleAutoTunnelDisconnectIfNeeded(transport: String) {
+        val rule = VpnStateStore.getAutoTunnelRule(this)
+        if (rule == "cellularOnly" && (transport == "wifi" || transport == "ethernet")) {
+            Log.i(TAG, "Auto-tunnel (:vpn): on $transport, stopping tunnel")
+            VpnStateStore.clearDesired(this)
+            coreExecutor.execute { stopActiveInternal("user", stopService = true) }
         }
     }
 
@@ -1129,6 +1163,9 @@ class EasyTierVpnService : VpnService() {
             }
         }
 
+        override fun parseConfigToJson(toml: String): String? =
+            EasyTierJNI.parseConfigToJson(toml)
+
         override fun connectInstance(instanceId: String, vpnOptionsJson: String?) {
             val opts = VpnOptions.fromJson(vpnOptionsJson)
             currentVpnOptions = opts
@@ -1242,6 +1279,11 @@ class EasyTierVpnService : VpnService() {
 
         override fun isAutoStartOnBoot(): Boolean =
             VpnStateStore.isAutoStartOnBoot(this@EasyTierVpnService)
+
+        override fun setAutoTunnelRule(rule: String) {
+            VpnStateStore.setAutoTunnelRule(this@EasyTierVpnService, rule)
+            AutoTunnelJobService.syncSchedule(this@EasyTierVpnService, rule)
+        }
 
         override fun getVpnStatusJson(): String {
             val spec = establishedSpec

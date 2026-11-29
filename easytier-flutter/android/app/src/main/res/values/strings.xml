@@ -22,4 +22,10 @@
     <string name="vpn_tile_label">EasyTier VPN</string>
     <string name="vpn_tile_state_on">Connected</string>
     <string name="vpn_tile_state_off">Not connected</string>
+
+    <!-- App shortcuts -->
+    <string name="shortcut_connect_short">Connect</string>
+    <string name="shortcut_connect_long">Connect EasyTier VPN</string>
+    <string name="shortcut_disconnect_short">Disconnect</string>
+    <string name="shortcut_disconnect_long">Disconnect EasyTier VPN</string>
 </resources>

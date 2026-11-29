@@ -73,6 +73,18 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_parseConfig(
     network_api::parse_config_jni(env, class, config)
 }
 
+/// Parse a TOML config string using the authoritative Rust `TomlConfigLoader`
+/// and return normalized JSON `{ "instanceId": ..., "config": ... }`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_parseConfigToJson(
+    env: JNIEnv,
+    class: JClass,
+    config: JString,
+) -> jstring {
+    logger::init();
+    network_api::parse_config_to_json_jni(env, class, config)
+}
+
 /// Start one local EasyTier network instance from TOML config text.
 ///
 /// Java signature:

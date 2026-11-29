@@ -23,6 +23,9 @@ object EasyTierJNI {
     external fun parseConfig(config: String): Int
 
     @JvmStatic
+    external fun parseConfigToJson(config: String): String?
+
+    @JvmStatic
     external fun runNetworkInstance(config: String): Int
 
     @JvmStatic

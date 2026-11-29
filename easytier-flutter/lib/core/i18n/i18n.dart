@@ -292,6 +292,16 @@ abstract final class I18n {
     'Imported': '已导入',
     'Add a network anyway — it will work for this session, and the reason above explains what to fix.':
         '仍可先添加网络，本次运行有效，上方提示说明了原因。',
+    'Use core parser': '使用核心解析',
+    'Parsed with EasyTier core.': '已使用 EasyTier 核心完成规范化解析。',
+    'Isolated :vpn service process (JNI)': '独立 :vpn 后台服务进程 (JNI)',
+    'Isolated (:vpn)': '独立进程 (:vpn)',
+    'Daemon RPC': '守护进程 RPC',
+    'In-process': '进程内',
+    'Daemon RPC address': '守护进程 RPC 地址',
+    'Desktop clients can run in-process or connect to an elevated easytier-core --rpc-portal daemon.':
+        '桌面端支持进程内直连，或通过 --rpc-portal 连接高权限 easytier-core 后台守护进程。',
+    'Saved. Restart app to apply execution mode.': '已保存，重启客户端后切换运行模式。',
     'No network configured': '尚未配置网络',
     'No networks yet': '还没有网络',
     'Add network to start routing peers.': '添加网络后即可开始组网。',

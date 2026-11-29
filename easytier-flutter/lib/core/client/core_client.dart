@@ -111,3 +111,11 @@ abstract interface class VpnOptionsAwareCoreClient {
   /// Fires when the `:vpn` process pushes a new state snapshot.
   Stream<void> get stateUpdates;
 }
+
+/// Implemented by transports that can parse TOML through the authoritative
+/// Rust `TomlConfigLoader` (`parse_config_to_json`).
+abstract interface class TomlParserCapable {
+  Future<({String? instanceId, NetworkConfig config})> parseTomlToConfig(
+    String toml,
+  );
+}
