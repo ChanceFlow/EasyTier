@@ -8,9 +8,8 @@ import android.os.Build
 import android.util.Log
 
 /**
- * Restores the EasyTier VPN tunnel after device reboot (`BOOT_COMPLETED`) or
- * an in-place APK update (`MY_PACKAGE_REPLACED`), matching WireGuard's
- * `RestoreOnBootReceiver` and v2rayNG's boot receiver pattern.
+ * Restores the `:vpn` tunnel directly inside the `:vpn` process after device
+ * reboot (`BOOT_COMPLETED`) or an in-place APK update (`MY_PACKAGE_REPLACED`).
  */
 class BootAndUpdateReceiver : BroadcastReceiver() {
 
@@ -28,13 +27,13 @@ class BootAndUpdateReceiver : BroadcastReceiver() {
         }
 
         val isUpgrade = action == Intent.ACTION_MY_PACKAGE_REPLACED
-        val spec = if (isUpgrade) {
-            VpnStateStore.loadDesiredSpec(context)
+        val targetId = if (isUpgrade) {
+            VpnStateStore.loadDesiredInstanceId(context)
         } else {
-            VpnStateStore.loadAutoBootSpec(context)
+            VpnStateStore.loadAutoBootInstanceId(context)
         }
-        if (spec == null) {
-            Log.d(TAG, "skipping restore on $action (no active/auto-boot spec)")
+        if (targetId == null) {
+            Log.d(TAG, "skipping restore on $action (no active/auto-boot profile)")
             return
         }
         if (VpnService.prepare(context) != null) {
@@ -51,7 +50,7 @@ class BootAndUpdateReceiver : BroadcastReceiver() {
             } else {
                 context.startService(serviceIntent)
             }
-            Log.i(TAG, "triggered background tunnel restore from $action")
+            Log.i(TAG, "triggered :vpn restore from $action")
         } catch (t: Throwable) {
             Log.w(TAG, "system blocked FGS restore on $action: ${t.message}")
         }

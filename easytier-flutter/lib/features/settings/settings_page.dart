@@ -13,7 +13,7 @@ import 'logs_page.dart';
 import 'settings_widgets.dart';
 import 'split_tunneling_page.dart';
 
-const _appVersion = '2.6.4+16';
+const _appVersion = '2.6.4+17';
 const _logLevels = ['off', 'warn', 'info', 'debug', 'trace'];
 
 /// Settings — global application preferences, core runtime diagnostics, and

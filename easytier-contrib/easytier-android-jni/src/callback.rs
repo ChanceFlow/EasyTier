@@ -84,6 +84,10 @@ impl JniConfigServerCallback {
         let event_json = unsafe { CStr::from_ptr(event_json) }
             .to_str()
             .map_err(|e| format!("Invalid config server event JSON: {:?}", e))?;
+        self.on_event_str(event_json)
+    }
+
+    pub(crate) fn on_event_str(&self, event_json: &str) -> Result<(), String> {
         let mut env = self
             .java_vm
             .attach_current_thread()
@@ -100,7 +104,7 @@ impl JniConfigServerCallback {
         ) {
             return Err(Self::clear_pending_exception(
                 &mut env,
-                "Failed to call config server callback",
+                "Failed to call event callback",
                 &e,
             ));
         }

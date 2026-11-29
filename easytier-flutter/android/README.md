@@ -66,15 +66,16 @@ is to copy the network's TOML from Config → source editor (`<>`) first.
 
 | File | Responsibility |
 | --- | --- |
-| `.../EasyTierApplication.kt` | Process-wide `FlutterEngine` cache (`easytier_main`) + `VpnHostBridge` owner, so destroying `MainActivity` never kills Dart/FFI or drops VPN events |
-| `.../VpnHostBridge.kt` | Owns `MethodChannel("com.kkrainbow.easytier/vpn")`, `EventChannel("com.kkrainbow.easytier/vpn/events")`, `MethodChannel("com.kkrainbow.easytier/app")`, notification watchdog, battery optimization, app enumeration, SAF file import/export, and app network monitor |
-| `.../VpnStateStore.kt` | Persists desired tunnel state, `instanceId`, `autoStartOnBoot`, `bypassLan`, and split-tunnel rules across process restarts, reboots, and APK updates |
-| `.../BootAndUpdateReceiver.kt` | Handles `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / `QUICKBOOT_POWERON` to restore the tunnel after phone reboot or in-place APK update |
-| `.../MainActivity.kt` | Thin UI host attached to the cached `FlutterEngine` (`shouldDestroyEngineWithHost() == false`); forwards permission/consent/SAF dialogs |
-| `.../EasyTierVpnService.kt` | Real `android.net.VpnService`: `establish()` → `detachFd()`, foreground service, `START_STICKY` restore, `onTaskRemoved` keepalive, `ConnectivityManager.NetworkCallback` (`setUnderlyingNetworks` + transport tracking), API 33+ `excludeRoute` LAN bypass, allow/disallow split tunneling, `isAlwaysOn`/`isLockdownEnabled`, `onRevoke` |
+| `.../com/easytier/jni/EasyTierJNI.kt` | JNI bindings loaded ONLY in `:vpn` (`libeasytier_android_jni.so`), wrapping `runNetworkInstance`, `setTunFd`, `collectNetworkInfos`, `callJsonRpc`, `startConfigServerClient`, `setInstanceEventCallback`, `getVersion` |
+| `.../aidl/.../IEasyTierVpnService.aidl` | Cross-process Binder API between the Flutter UI process and `:vpn` service process |
+| `.../VpnHostBridge.kt` | UI-process bridge bound to `:vpn` via `ServiceConnection` (`BIND_AUTO_CREATE`), exposing `vpn_service`, `vpn`, `vpn/events`, and `app` channels plus SAF / app-list / battery helpers |
+| `.../VpnCoreConfigStore.kt` | Single-owner JSON/TOML store (`easytier_flutter.json`) inside `:vpn` |
+| `.../VpnStateStore.kt` | Persists desired `instanceId`, `autoStartOnBoot`, `bypassLan`, and split-tunnel rules inside `:vpn` |
+| `.../BootAndUpdateReceiver.kt` | Runs in `:vpn`; handles `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / `QUICKBOOT_POWERON` |
+| `.../MainActivity.kt` | Standard lightweight `FlutterActivity` in the UI process; destroying it reclaims UI RAM without touching `:vpn` |
+| `.../EasyTierVpnService.kt` | Runs in `android:process=":vpn"`: owns Rust core + TUN fd + 1s native notification heartbeat + hot route reconcile + `NetworkCallback` + `onRevoke` |
 | `.../VpnNotification.kt` | Single source of truth for the ongoing notification (channel id, notification id, copy, actions, rate formatting) |
-| `.../EasyTierVpnTileService.kt` | Quick-settings tile (start/stop; stop works headlessly without opening the app) |
-| `.../VpnEvents.kt` | Process-wide event bus (service → host bridge) and tile → Dart bridge |
+| `.../EasyTierVpnTileService.kt` | Runs in `:vpn`: quick-settings tile that starts/stops the active tunnel directly without launching UI when consent & config exist |
 | `res/values{,-zh-rCN}/strings.xml` | Notification/tile copy |
 | `res/drawable/ic_notification.xml`, `vpn_tile_icon.xml` | Status-bar and tile icons |
 

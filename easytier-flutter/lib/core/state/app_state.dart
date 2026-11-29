@@ -110,6 +110,7 @@ class AppState extends ChangeNotifier {
   StreamSubscription<String?>? _vpnRestoreSub;
   StreamSubscription<String?>? _vpnNetworkSub;
   StreamSubscription<void>? _configServerSub;
+  StreamSubscription<void>? _vpnStateSub;
 
   NetworkInstance? get active {
     for (final instance in instances) {
@@ -142,6 +143,17 @@ class AppState extends ChangeNotifier {
       if (cfgCapable != null) {
         _configServerSub = cfgCapable.configServerUpdates.listen((_) {
           unawaited(_onConfigServerUpdated());
+        });
+      }
+      if (client is VpnOptionsAwareCoreClient) {
+        final vpnAware = client as VpnOptionsAwareCoreClient;
+        await vpnAware.updateVpnOptions(
+          bypassLan: bypassLan,
+          splitTunnelMode: splitTunnelMode.wireName,
+          splitTunnelPackages: splitTunnelPackages,
+        );
+        _vpnStateSub = vpnAware.stateUpdates.listen((_) {
+          unawaited(refresh());
         });
       }
       _syncStorageWarning();
@@ -281,8 +293,8 @@ class AppState extends ChangeNotifier {
   /// because a configuration write or a single poll hiccup went wrong.
   String? connectError;
 
-  /// True only while a tunnel start is in flight (Home shows "Connecting…").
-  bool get isConnecting => _connecting;
+  /// True while a tunnel start is in flight (Home shows "Connecting…").
+  bool get isConnecting => _connecting || status.phase == ConnectionPhase.connecting;
   bool _connecting = false;
 
   /// True only while a teardown is in flight (Home shows "Disconnecting…").
@@ -377,6 +389,20 @@ class AppState extends ChangeNotifier {
   Future<void> _reconcileNativeVpn() async {
     final controller = vpnController;
     if (controller == null || busy) return;
+    if (client is VpnOptionsAwareCoreClient) {
+      // Dedicated `:vpn` process owns TUN & core together; just read status
+      // for Always-on / Lockdown banners and select any running instance.
+      try {
+        final native = await controller.status();
+        vpnAlwaysOn = native.isAlwaysOn;
+        vpnLockdownEnabled = native.isLockdownEnabled;
+        final running = instances.where((instance) => instance.enabled);
+        if (running.isNotEmpty) {
+          _reconcileActiveId(preferredId: running.first.id);
+        }
+      } catch (_) {}
+      return;
+    }
     try {
       final native = await controller.refresh();
       vpnAlwaysOn = native.isAlwaysOn;
@@ -502,6 +528,11 @@ class AppState extends ChangeNotifier {
       final collected = await client.collectStatus(id);
       if (_disposed || activeId != id) return;
       status = collected;
+      if (client is VpnOptionsAwareCoreClient) {
+        connectError = collected.phase == ConnectionPhase.error
+            ? collected.error
+            : null;
+      }
       if (client is ConfigServerCapable) {
         configServerConnected =
             (client as ConfigServerCapable).isConfigServerConnected();
@@ -510,6 +541,13 @@ class AppState extends ChangeNotifier {
 
       final vpn = vpnController;
       if (vpn != null && !busy) {
+        if (client is VpnOptionsAwareCoreClient) {
+          final native = await vpn.status();
+          if (_disposed || activeId != id || busy) return;
+          vpnAlwaysOn = native.isAlwaysOn;
+          vpnLockdownEnabled = native.isLockdownEnabled;
+          return;
+        }
         final native = await vpn.refresh();
         if (_disposed || activeId != id || busy) return;
         vpnAlwaysOn = native.isAlwaysOn;
@@ -629,8 +667,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     String? startedId;
     try {
-      final needsVpn = _needsAndroidVpn(config);
-      if (needsVpn) {
+      if (_needsVpnConsent(config)) {
         final granted = await vpnController!.prepare();
         if (!granted) {
           throw StateError(
@@ -638,6 +675,14 @@ class AppState extends ChangeNotifier {
           );
         }
         if (generation != _connectGeneration) return;
+      }
+
+      if (client is VpnOptionsAwareCoreClient) {
+        await (client as VpnOptionsAwareCoreClient).updateVpnOptions(
+          bypassLan: bypassLan,
+          splitTunnelMode: splitTunnelMode.wireName,
+          splitTunnelPackages: splitTunnelPackages,
+        );
       }
 
       final previousVpnId = _vpnInstanceId;
@@ -666,7 +711,11 @@ class AppState extends ChangeNotifier {
       await _attachVpnIfNeeded(startedId, config, generation: generation);
       if (generation != _connectGeneration) return;
       await refresh();
-      _log(LogLevel.info, 'tunnel', 'Connected · ${status.peers.length} peers');
+      if (status.phase.isUp) {
+        _log(LogLevel.info, 'tunnel', 'Connected · ${status.peers.length} peers');
+      } else if (client is VpnOptionsAwareCoreClient) {
+        _log(LogLevel.info, 'tunnel', 'Tunnel starting in :vpn service');
+      }
     } catch (error) {
       final message = _describeError(error);
       lastError = message;
@@ -708,7 +757,7 @@ class AppState extends ChangeNotifier {
   /// end: cancelling bumps the generation, which makes every pending await
   /// bail out and the half-started instance get stopped.
   Future<void> cancelConnect() async {
-    if (!_connecting) return;
+    if (!_connecting && status.phase != ConnectionPhase.connecting) return;
     _log(LogLevel.info, 'tunnel', 'Connection attempt cancelled');
     _connectGeneration++;
     _completeVirtualIpSignal();
@@ -717,14 +766,18 @@ class AppState extends ChangeNotifier {
     _disconnecting = true;
     _notify();
     try {
-      final vpn = vpnController;
-      if (vpn != null && vpn.isConnected) {
-        await _disconnectVpnQuietly(vpn);
+      if (client is VpnOptionsAwareCoreClient) {
+        await (client as VpnOptionsAwareCoreClient).cancelConnect();
+      } else {
+        final vpn = vpnController;
+        if (vpn != null && vpn.isConnected) {
+          await _disconnectVpnQuietly(vpn);
+        }
+        _vpnInstanceId = null;
+        _pendingVpnInstanceId = null;
+        _activeVpnRequest = null;
+        if (id != null) await client.stopInstance(id);
       }
-      _vpnInstanceId = null;
-      _pendingVpnInstanceId = null;
-      _activeVpnRequest = null;
-      if (id != null) await client.stopInstance(id);
       status = InstanceStatus(instanceId: id ?? '', phase: ConnectionPhase.stopped);
       connectError = null;
     } catch (error) {
@@ -1108,7 +1161,13 @@ class AppState extends ChangeNotifier {
     bypassLan = enabled;
     _savePreferences();
     notifyListeners();
-    if (activeId != null && connected) {
+    if (client is VpnOptionsAwareCoreClient) {
+      await (client as VpnOptionsAwareCoreClient).updateVpnOptions(
+        bypassLan: bypassLan,
+        splitTunnelMode: splitTunnelMode.wireName,
+        splitTunnelPackages: splitTunnelPackages,
+      );
+    } else if (activeId != null && connected) {
       await _reconcileVpnIfNeeded(activeId!);
     }
   }
@@ -1121,7 +1180,13 @@ class AppState extends ChangeNotifier {
     splitTunnelPackages = List<String>.unmodifiable(packages);
     _savePreferences();
     notifyListeners();
-    if (activeId != null && connected) {
+    if (client is VpnOptionsAwareCoreClient) {
+      await (client as VpnOptionsAwareCoreClient).updateVpnOptions(
+        bypassLan: bypassLan,
+        splitTunnelMode: splitTunnelMode.wireName,
+        splitTunnelPackages: splitTunnelPackages,
+      );
+    } else if (activeId != null && connected) {
       await _reconcileVpnIfNeeded(activeId!);
     }
   }
@@ -1162,14 +1227,16 @@ class AppState extends ChangeNotifier {
 
   // ---- VPN data plane ------------------------------------------------------
 
-  bool _needsAndroidVpn(NetworkConfig config) {
+  bool _needsVpnConsent(NetworkConfig config) {
     final controller = vpnController;
     if (controller == null || controller.service is UnsupportedVpnService) {
       return false;
     }
-    if (client is! TunFdCapable) return false;
     return !config.noTun;
   }
+
+  bool _needsAndroidVpn(NetworkConfig config) =>
+      _needsVpnConsent(config) && client is TunFdCapable;
 
   void _wireVpn(VpnController controller) {
     controller.sink = CallbackTunFdSink((fd) async {
@@ -1654,6 +1721,7 @@ class AppState extends ChangeNotifier {
     _pollTimer?.cancel();
     _eventSub?.cancel();
     _configServerSub?.cancel();
+    _vpnStateSub?.cancel();
     _vpnTileSub?.cancel();
     _vpnRestoreSub?.cancel();
     _vpnNetworkSub?.cancel();

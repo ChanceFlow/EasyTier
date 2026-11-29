@@ -1306,7 +1306,7 @@ class FfiCoreClient
       if (id == null || configJson is! Map) continue;
       entries.add((
         id: id,
-        config: _configFromJson(Map<String, dynamic>.from(configJson)),
+        config: configFromJson(Map<String, dynamic>.from(configJson)),
       ));
     }
     return entries;
@@ -1392,7 +1392,7 @@ class FfiCoreClient
         for (final entry in _configs.entries)
           <String, Object?>{
             'id': entry.key,
-            'config': _configToJson(entry.value),
+            'config': configToJson(entry.value),
           },
       ],
     });
@@ -1465,7 +1465,7 @@ class FfiCoreClient
 
   // ===== Config <-> JSON =====
 
-  static Map<String, Object?> _configToJson(NetworkConfig config) =>
+  static Map<String, Object?> configToJson(NetworkConfig config) =>
       <String, Object?>{
         'instanceName': config.instanceName,
         'hostname': config.hostname,
@@ -1522,7 +1522,7 @@ class FfiCoreClient
         ],
       };
 
-  static NetworkConfig _configFromJson(Map<String, dynamic> json) {
+  static NetworkConfig configFromJson(Map<String, dynamic> json) {
     final forwards = _asList(json['portForwards']) ?? const <Object?>[];
     final aclRules = _asList(json['aclRules']) ?? const <Object?>[];
     return NetworkConfig(

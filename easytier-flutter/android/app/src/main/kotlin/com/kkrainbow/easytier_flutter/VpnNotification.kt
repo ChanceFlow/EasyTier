@@ -134,7 +134,7 @@ internal object VpnNotification {
      * the notification then belongs to the system's FGS lifecycle.
      */
     fun notify(context: Context, state: State) {
-        if (!EasyTierVpnService.isForegroundAlive()) return
+        if (!EasyTierVpnService.isTunnelOrCoreRunning()) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         try {
             manager.notify(NOTIFICATION_ID, build(context, state))

@@ -96,3 +96,18 @@ abstract interface class DiagnosticsCapable {
   /// Updates the core Rust file/console log level (`trace|debug|info|warn|error`).
   Future<void> setCoreLogLevel(String level);
 }
+
+/// Implemented by transports that own the Android `:vpn` tunnel directly and
+/// therefore receive split-tunneling / LAN-bypass options instead of raw fds.
+abstract interface class VpnOptionsAwareCoreClient {
+  Future<void> updateVpnOptions({
+    required bool bypassLan,
+    required String splitTunnelMode,
+    required List<String> splitTunnelPackages,
+  });
+
+  Future<void> cancelConnect();
+
+  /// Fires when the `:vpn` process pushes a new state snapshot.
+  Stream<void> get stateUpdates;
+}

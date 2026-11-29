@@ -81,8 +81,16 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl = true
+    }
+
     buildTypes {
         release {
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = when {
                 hasReleaseKey -> signingConfigs.getByName("release")
                 internalKeystore.exists() -> signingConfigs.getByName("internal")

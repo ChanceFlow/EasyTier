@@ -26,6 +26,7 @@
 mod callback;
 mod config_server_api;
 mod error;
+mod instance_event_api;
 mod json_rpc_api;
 mod logger;
 mod network_api;
@@ -268,4 +269,44 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_isConfigServerClientCon
 ) -> jboolean {
     logger::init();
     config_server_api::is_config_server_client_connected_jni(env, class)
+}
+
+/// Return the embedded EasyTier core version string.
+///
+/// Java signature:
+/// `EasyTierJNI.getVersion(): String?`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_getVersion(
+    env: JNIEnv,
+    class: JClass,
+) -> jstring {
+    logger::init();
+    instance_event_api::get_version_jni(env, class)
+}
+
+/// Register a callback receiving JSON instance runtime events (`onEvent(String)`).
+///
+/// Java signature:
+/// `EasyTierJNI.setInstanceEventCallback(callback: InstanceEventCallback?): Int`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_setInstanceEventCallback(
+    env: JNIEnv,
+    class: JClass,
+    callback: JObject,
+) -> jint {
+    logger::init();
+    instance_event_api::set_instance_event_callback_jni(env, class, callback)
+}
+
+/// Remove any active instance runtime event callback.
+///
+/// Java signature:
+/// `EasyTierJNI.clearInstanceEventCallback(): Int`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_clearInstanceEventCallback(
+    env: JNIEnv,
+    class: JClass,
+) -> jint {
+    logger::init();
+    instance_event_api::clear_instance_event_callback_jni(env, class)
 }
